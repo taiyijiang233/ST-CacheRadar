@@ -1,5 +1,5 @@
 /**
- * 账单雷达 ST-CacheRadar v1.6.0
+ * 账单雷达 ST-CacheRadar v1.6.3
  * Author: 太一
  *
  * Pure frontend SillyTavern extension (Gemini 4 specialized, multi-provider compatible):
@@ -16,16 +16,16 @@
     'use strict';
 
     const EXT_KEY = 'ST_CacheRadar';
-    const VERSION = '1.6.0';
+    const VERSION = '1.6.3';
     const AUTHOR = '太一';
     const OK_LOCK_REGEX = /single (?:brief check|token)\s*\("OK"\)|immediately.*?"OK"|end native\/internal thinking immediately/i;
     const OK_LOCK_TEXT = '\n\n[Internal Thinking Limit]\n- End native/internal thinking IMMEDIATELY after a single brief check ("OK").\n- If the active preset specifies a visible thinking/scratchpad tag, put all planning there; otherwise begin the reply directly without lengthy hidden reasoning.';
 
     // Reference pricing table ($ per 1M tokens) — relays can adjust via priceMultiplier
     const MODEL_PRICING = [
-        { match: /gemini-4-argon|gemini-4-carbon/i, inRate: 4.0, cacheRate: 0.20, outRate: 20.0, over200kMult: 2, defaultTtlSec: 540, label: 'Gemini 4 Argon' },
-        { match: /gemini-4-neon/i, inRate: 3.0, cacheRate: 0.15, outRate: 15.0, over200kMult: 1, defaultTtlSec: 540, label: 'Gemini 4 Neon' },
-        { match: /gemini-4-hydrogen/i, inRate: 1.5, cacheRate: 0.075, outRate: 7.5, over200kMult: 1, defaultTtlSec: 540, label: 'Gemini 4 Hydrogen' },
+        { match: /gemini[-_]?4[-_]?argon|gemini[-_]?4[-_]?carbon/i, inRate: 4.0, cacheRate: 0.20, outRate: 20.0, over200kMult: 2, defaultTtlSec: 540, label: 'Gemini 4 Argon' },
+        { match: /gemini[-_]?4[-_]?neon/i, inRate: 3.0, cacheRate: 0.15, outRate: 15.0, over200kMult: 1, defaultTtlSec: 540, label: 'Gemini 4 Neon' },
+        { match: /gemini[-_]?4[-_]?hydrogen/i, inRate: 1.5, cacheRate: 0.075, outRate: 7.5, over200kMult: 1, defaultTtlSec: 540, label: 'Gemini 4 Hydrogen' },
         { match: /gemini-3\.5-flash-lite|gemini-3\.1-flash-lite|gemini-2\.5-flash-lite/i, inRate: 0.10, cacheRate: 0.01, outRate: 0.40, over200kMult: 1, defaultTtlSec: 420, label: 'Gemini Flash-Lite' },
         { match: /gemini-3\.[5-9]-flash/i, inRate: 1.50, cacheRate: 0.15, outRate: 9.00, over200kMult: 1, defaultTtlSec: 420, label: 'Gemini 3.5+ Flash' },
         { match: /gemini-3.*flash|gemini-2\.5-flash/i, inRate: 0.30, cacheRate: 0.03, outRate: 2.50, over200kMult: 1, defaultTtlSec: 420, label: 'Gemini Flash' },
@@ -41,7 +41,7 @@
     const DEFAULT_SETTINGS = {
         enabled: true,
         geminiOnlyMode: false,
-        autoOkLock: false,
+        autoOkLock: true,
         showMessagePill: true,
         showFloatingChip: true,
         chipCollapsed: false,
@@ -85,7 +85,55 @@
         pendingAttachRecord: null,
         noUsageStreak: 0,
         timerId: null,
+        debugLog: [], // privacy-safe ring buffer of recent 45 runtime events
     };
+
+    function pushDebugLog(tag, detail) {
+        try {
+            const d = new Date();
+            const hh = String(d.getHours()).padStart(2, '0');
+            const mm = String(d.getMinutes()).padStart(2, '0');
+            const ss = String(d.getSeconds()).padStart(2, '0');
+            const line = `[${hh}:${mm}:${ss}] [${tag}] ${String(detail || '')}`;
+            runtime.debugLog.push(line);
+            if (runtime.debugLog.length > 45) runtime.debugLog.shift();
+            const box = document.getElementById('stcr-log-box');
+            if (box && box.classList.contains('stcr-open')) {
+                refreshDebugLogView();
+            }
+        } catch {}
+    }
+
+    function buildExportableDebugLog() {
+        const s = getSettings();
+        const oai = getCtx()?.chatCompletionSettings;
+        const src = getActiveSourceName();
+        const model = getActiveModelName() || '(unknown)';
+        const header = [
+            `=== ST-CacheRadar v${VERSION} 脱敏排障日志 ===`,
+            `time=${new Date().toISOString()} | source=${src} | model=${model}`,
+            `enabled=${Boolean(s.enabled)} | pill=${Boolean(s.showMessagePill)} | chip=${Boolean(s.showFloatingChip)} | geminiOnly=${Boolean(s.geminiOnlyMode)} | autoOkLock=${Boolean(s.autoOkLock)}`,
+            `stream_openai=${oai ? String(oai.stream_openai) : 'n/a'} | use_sysprompt=${oai ? String(oai.use_sysprompt) : 'n/a'} | mult=${getEffectiveMultiplier(src, s)} | rate=${s.usdToRmb}`,
+            `noUsageStreak=${runtime.noUsageStreak} | pendingSnaps=${runtime.pendingSnapshots.length} | hasPendingAttach=${Boolean(runtime.pendingAttachRecord)}`,
+        ];
+        const hist = (s.history || []).slice(0, 6).map((h, i) =>
+            `  [${i}] ${h.model} | in=${h.promptTokens} cached=${h.cachedTokens}(${h.hitPct}%) out=${h.outputTokens} think=${h.thoughtsTokens} | main=${h.isMainChatCall !== false} | code=${h.diag?.code || '-'}`
+        );
+        return [
+            ...header,
+            '',
+            '--- 最近运行事件 (最新在下) ---',
+            ...(runtime.debugLog.length ? runtime.debugLog : ['(当前页面尚无运行事件，发 1 条消息后会实时记录)']),
+            '',
+            '--- 最近 6 条已存账单 ---',
+            ...(hist.length ? hist : ['(暂无已存账单)']),
+        ].join('\n');
+    }
+
+    function refreshDebugLogView() {
+        const pre = document.getElementById('stcr-log-pre');
+        if (pre) pre.textContent = buildExportableDebugLog();
+    }
 
     function getCtx() {
         return typeof SillyTavern !== 'undefined' && typeof SillyTavern.getContext === 'function'
@@ -211,7 +259,7 @@
     function isGemini4ThinkingModel(model) {
         const m = String(model || '');
         if (/-(?:image|tts|live|audio|embedding)\b/i.test(m)) return false;
-        return /(?:^|[/:])gemini-4/i.test(m) || /gemini-4/i.test(m);
+        return /(?:^|[/:])gemini[-_]?4/i.test(m) || /gemini[-_]?4/i.test(m);
     }
 
     function isExplicitReasoningModel(model) {
@@ -840,6 +888,7 @@
             }
 
             if (acc.promptTokens <= 0 && acc.outputTokens <= 0) {
+                pushDebugLog('usage_missing', `ct=${contentType || 'none'} main=${Boolean(reqSnap?.isMainType)} model=${acc.model || '?'} (响应未含usage字段)`);
                 if (reqSnap?.isMainType) {
                     runtime.noUsageStreak += 1;
                     updateDashboardUI();
@@ -848,8 +897,10 @@
             }
 
             runtime.noUsageStreak = 0;
+            pushDebugLog('usage_ok', `provider=${acc.provider || '?'} model=${acc.model || '?'} in=${acc.promptTokens} cached=${acc.cachedTokens} out=${acc.outputTokens} think=${acc.thoughtsTokens} main=${Boolean(reqSnap?.isMainType)}`);
             finalizeUsageRecord(acc, reqSnap);
         } catch (err) {
+            pushDebugLog('stream_err', err?.message || String(err));
             console.debug('[ST-CacheRadar] stream inspect skipped:', err);
         } finally {
             if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
@@ -911,7 +962,10 @@
         const now = Date.now();
         const model = acc.model || reqSnap?.model || getActiveModelName() || 'unknown';
         const src = reqSnap?.source || getActiveSourceName();
-        if (!shouldMonitorModel(model, src, settings)) return;
+        if (!shouldMonitorModel(model, src, settings)) {
+            pushDebugLog('skip_model', `geminiOnlyMode active, skipped model=${model} src=${src}`);
+            return;
+        }
 
         const pricing = getPricing(model, acc.promptTokens, settings, src);
         const bt = computeBillableTokens(acc);
@@ -1100,6 +1154,7 @@
         }
 
         runtime.pendingAttachRecord = null;
+        pushDebugLog('attach_pill', `floor=#${idx} hit=${record.hitPct}% code=${record.diag?.code || '-'} fallback=${isFallback}`);
         renderPillForMessage(idx, record);
         try {
             if (typeof ctx.saveChat === 'function') {
@@ -2172,9 +2227,20 @@
                     <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-adv">📊 高级拆分视图</button>
                     <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-audit">🩺 一键体检当前预设</button>
                     <button type="button" class="stcr-btn" id="stcr-btn-copy">📋 复制省钱对比战报</button>
+                    <button type="button" class="stcr-btn" id="stcr-btn-logs">🪵 排障日志</button>
                     <button type="button" class="stcr-btn" id="stcr-btn-reset">🗑 清零统计</button>
                 </div>
                 <div class="stcr-audit-box" id="stcr-audit-box"></div>
+                <div class="stcr-log-box" id="stcr-log-box">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <b>🪵 最近运行日志（已脱敏，不含聊天内容/密钥）</b>
+                        <span style="display:inline-flex;gap:5px;">
+                            <button type="button" class="stcr-btn" id="stcr-btn-copy-logs" style="padding:3px 8px;font-size:11px;">📋 一键复制日志</button>
+                            <button type="button" class="stcr-btn" id="stcr-btn-refresh-logs" style="padding:3px 8px;font-size:11px;">刷新</button>
+                        </span>
+                    </div>
+                    <pre class="stcr-log-pre" id="stcr-log-pre"></pre>
+                </div>
 
                 <div class="stcr-setting-row">
                     <label for="stcr-opt-enabled">启用账单雷达监控</label>
@@ -2341,6 +2407,25 @@
                 if (typeof toastr !== 'undefined') toastr.info(summary, '账单雷达');
             }
         });
+        document.getElementById('stcr-btn-logs')?.addEventListener('click', () => {
+            const box = document.getElementById('stcr-log-box');
+            if (!box) return;
+            box.classList.toggle('stcr-open');
+            if (box.classList.contains('stcr-open')) refreshDebugLogView();
+        });
+        document.getElementById('stcr-btn-refresh-logs')?.addEventListener('click', () => {
+            refreshDebugLogView();
+            if (typeof toastr !== 'undefined') toastr.info('已刷新排障日志', '账单雷达');
+        });
+        document.getElementById('stcr-btn-copy-logs')?.addEventListener('click', async () => {
+            const txt = buildExportableDebugLog();
+            try {
+                await navigator.clipboard.writeText(txt);
+                if (typeof toastr !== 'undefined') toastr.success('已复制脱敏排障日志！可直接发给作者或 AI 排查', '账单雷达');
+            } catch {
+                if (typeof toastr !== 'undefined') toastr.info(txt, '账单雷达');
+            }
+        });
         document.getElementById('stcr-btn-reset')?.addEventListener('click', () => {
             const s = getSettings();
             s.stats = JSON.parse(JSON.stringify(DEFAULT_SETTINGS.stats));
@@ -2365,20 +2450,48 @@
             try { parsedBody = JSON.parse(init.body); } catch {}
         }
 
-        // If body is uncompressed JSON, match strictly by model + message count + lastMsgHash
+        // If body is uncompressed JSON, match strictly first, then allow post-EJS/Prompt-Template mutation fallback
         if (parsedBody && Array.isArray(parsedBody.messages)) {
             const bModel = String(parsedBody.model || '');
             const bCount = parsedBody.messages.length;
             const bLastHash = computeLastMsgHash(parsedBody.messages);
-            const idx = runtime.pendingSnapshots.findIndex(s =>
+            const hasSchema = Boolean(parsedBody.json_schema || parsedBody.response_format);
+
+            let idx = runtime.pendingSnapshots.findIndex(s =>
                 (!bModel || !s.model || s.model === bModel) &&
                 s.totalMsgCount === bCount &&
                 (!bLastHash || s.lastMsgHash === bLastHash)
             );
             if (idx >= 0) {
+                pushDebugLog('fetch_match', `mode=strict model=${bModel || '?'} msgs=${bCount}`);
                 return runtime.pendingSnapshots.splice(idx, 1)[0];
             }
+
+            // Fallback: another extension (e.g. ST-Prompt-Template / JS-Slash-Runner) mutated messages after our event listener!
+            if (!hasSchema) {
+                const recentIdx = runtime.pendingSnapshots.findIndex(s =>
+                    s.isMainType &&
+                    (now - s.ts) < 5000 &&
+                    (!bModel || !s.model || s.model === bModel)
+                );
+                if (recentIdx >= 0) {
+                    const baseSnap = runtime.pendingSnapshots.splice(recentIdx, 1)[0];
+                    pushDebugLog('fetch_match', `mode=fallback_main(post-EJS) model=${bModel || baseSnap.model} msgs=${baseSnap.totalMsgCount}->${bCount}`);
+                    const finalSnap = buildRequestSnapshot({
+                        ...parsedBody,
+                        model: bModel || baseSnap.model,
+                        chat_completion_source: parsedBody.chat_completion_source || baseSnap.source,
+                        type: baseSnap.reqType || 'normal',
+                    });
+                    finalSnap.okLockMode = baseSnap.okLockMode || 'off';
+                    finalSnap.presetName = baseSnap.presetName || finalSnap.presetName;
+                    finalSnap.enabledMap = baseSnap.enabledMap || finalSnap.enabledMap;
+                    return finalSnap;
+                }
+            }
+
             // No matching CHAT_COMPLETION_SETTINGS_READY snapshot -> direct side-call (e.g., LittleWhiteBox summary)!
+            pushDebugLog('fetch_match', `mode=side_call model=${bModel || '?'} msgs=${bCount} schema=${hasSchema} pending=${runtime.pendingSnapshots.length}`);
             return {
                 ts: now,
                 chatKey: getCurrentChatKey(),
@@ -2450,7 +2563,10 @@
                     snap.lastMsgHash = computeLastMsgHash(data?.messages);
                     runtime.pendingSnapshots.push(snap);
                     if (runtime.pendingSnapshots.length > 8) runtime.pendingSnapshots.shift();
-                } catch {}
+                    pushDebugLog('settings_ready', `model=${snap.model || '?'} src=${snap.source || '?'} type=${snap.reqType} main=${snap.isMainType} msgs=${snap.totalMsgCount} sys=${snap.sysLen}c lock=${snap.okLockMode}`);
+                } catch (err) {
+                    pushDebugLog('settings_err', err?.message || String(err));
+                }
             });
         }
 
@@ -2532,6 +2648,7 @@
                     updateDashboardUI();
                 }, 15000);
             }
+            pushDebugLog('init', `v${VERSION} ready | src=${getActiveSourceName()} model=${getActiveModelName() || '?'}`);
             console.info(`[ST-CacheRadar] v${VERSION} loaded (by ${AUTHOR})`);
         } catch (err) {
             console.error('[ST-CacheRadar] init error:', err);
