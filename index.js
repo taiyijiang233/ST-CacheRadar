@@ -1,0 +1,2540 @@
+/**
+ * 账单雷达 ST-CacheRadar v1.6.0
+ * Author: 太一
+ *
+ * Pure frontend SillyTavern extension (Gemini 4 specialized, multi-provider compatible):
+ * - Passively parses Gemini usageMetadata (cachedContentTokenCount & thoughtsTokenCount),
+ *   Claude (cache_read/cache_creation_input_tokens), and OpenAI/DeepSeek usage without double-counting reasoning tokens.
+ * - Matches concurrent requests via FIFO fingerprint queue (prevents background quiet/summary calls from colliding).
+ * - Multi-swipe safe (syncs swipe_info[swipe_id].extra and listens to MESSAGE_SWIPED).
+ * - Non-destructive Gemini 4 2-token "OK" lock (multimodal-safe, excludes quiet/json_schema/image models).
+ * - Automatic root-cause cache-miss attribution, mid-chat shift detection, privacy-safe AI Debug Pack,
+ *   cost breakdown bar, TTFT/total timing, 10-turn health strip, and read-only Preset Hygiene Audit.
+ */
+
+(() => {
+    'use strict';
+
+    const EXT_KEY = 'ST_CacheRadar';
+    const VERSION = '1.6.0';
+    const AUTHOR = '太一';
+    const OK_LOCK_REGEX = /single (?:brief check|token)\s*\("OK"\)|immediately.*?"OK"|end native\/internal thinking immediately/i;
+    const OK_LOCK_TEXT = '\n\n[Internal Thinking Limit]\n- End native/internal thinking IMMEDIATELY after a single brief check ("OK").\n- If the active preset specifies a visible thinking/scratchpad tag, put all planning there; otherwise begin the reply directly without lengthy hidden reasoning.';
+
+    // Reference pricing table ($ per 1M tokens) — relays can adjust via priceMultiplier
+    const MODEL_PRICING = [
+        { match: /gemini-4-argon|gemini-4-carbon/i, inRate: 4.0, cacheRate: 0.20, outRate: 20.0, over200kMult: 2, defaultTtlSec: 540, label: 'Gemini 4 Argon' },
+        { match: /gemini-4-neon/i, inRate: 3.0, cacheRate: 0.15, outRate: 15.0, over200kMult: 1, defaultTtlSec: 540, label: 'Gemini 4 Neon' },
+        { match: /gemini-4-hydrogen/i, inRate: 1.5, cacheRate: 0.075, outRate: 7.5, over200kMult: 1, defaultTtlSec: 540, label: 'Gemini 4 Hydrogen' },
+        { match: /gemini-3\.5-flash-lite|gemini-3\.1-flash-lite|gemini-2\.5-flash-lite/i, inRate: 0.10, cacheRate: 0.01, outRate: 0.40, over200kMult: 1, defaultTtlSec: 420, label: 'Gemini Flash-Lite' },
+        { match: /gemini-3\.[5-9]-flash/i, inRate: 1.50, cacheRate: 0.15, outRate: 9.00, over200kMult: 1, defaultTtlSec: 420, label: 'Gemini 3.5+ Flash' },
+        { match: /gemini-3.*flash|gemini-2\.5-flash/i, inRate: 0.30, cacheRate: 0.03, outRate: 2.50, over200kMult: 1, defaultTtlSec: 420, label: 'Gemini Flash' },
+        { match: /gemini-3.*pro|gemini-2\.5-pro/i, inRate: 1.25, cacheRate: 0.125, outRate: 10.0, over200kMult: 2, defaultTtlSec: 420, label: 'Gemini Pro' },
+        { match: /claude-opus-4|claude-4-opus/i, inRate: 15.0, cacheRate: 1.50, outRate: 75.0, over200kMult: 1, defaultTtlSec: 300, label: 'Claude Opus' },
+        { match: /claude.*sonnet/i, inRate: 3.0, cacheRate: 0.30, outRate: 15.0, over200kMult: 1, defaultTtlSec: 300, label: 'Claude Sonnet' },
+        { match: /claude.*haiku/i, inRate: 0.80, cacheRate: 0.08, outRate: 4.0, over200kMult: 1, defaultTtlSec: 300, label: 'Claude Haiku' },
+        { match: /deepseek-reasoner|deepseek-r1/i, inRate: 0.55, cacheRate: 0.14, outRate: 2.19, over200kMult: 1, defaultTtlSec: 600, label: 'DeepSeek R1' },
+        { match: /deepseek/i, inRate: 0.28, cacheRate: 0.028, outRate: 0.42, over200kMult: 1, defaultTtlSec: 600, label: 'DeepSeek' },
+        { match: /gpt-5|gpt-4\.1|gpt-4o/i, inRate: 2.50, cacheRate: 0.625, outRate: 10.0, over200kMult: 1, defaultTtlSec: 300, label: 'OpenAI GPT' },
+    ];
+
+    const DEFAULT_SETTINGS = {
+        enabled: true,
+        geminiOnlyMode: false,
+        autoOkLock: false,
+        showMessagePill: true,
+        showFloatingChip: true,
+        chipCollapsed: false,
+        showAlertToast: true,
+        showUsd: true,
+        includeDebugSnippet: false,
+        usdToRmb: 6.68,
+        priceMultiplier: 1.0,
+        multiplierBySource: {},
+        rateVersion: '2026-12',
+        defaultInRate: 3.0,
+        defaultCacheRate: 0.15,
+        defaultOutRate: 15.0,
+        thoughtsWarnThreshold: 150,
+        stats: {
+            todayDate: '',
+            todayUsd: 0,
+            todaySavedUsd: 0,
+            todayTurns: 0,
+            todayHitTurns: 0,
+            totalUsd: 0,
+            totalSavedUsd: 0,
+            totalTurns: 0,
+            totalHitTurns: 0,
+            observedMaxHitGapSec: 0,
+            observedMinTimeoutMissGapSec: 0,
+            baselineTurn: null,
+            optimizedTurn: null,
+        },
+        history: [], // recent 30 records (slim)
+    };
+
+    // Runtime-only state (not persisted)
+    const runtime = {
+        pendingSnapshots: [], // FIFO queue for safe concurrent matching
+        lastSnapshotByScope: new Map(), // `${chatKey}::${model}` -> full snapshot
+        lastRecord: null, // full in-memory record (with snippets for local display)
+        lastTurnFinishedAt: 0,
+        lastTurnModel: '',
+        lastTurnTtlSec: 540,
+        pendingAttachRecord: null,
+        noUsageStreak: 0,
+        timerId: null,
+    };
+
+    function getCtx() {
+        return typeof SillyTavern !== 'undefined' && typeof SillyTavern.getContext === 'function'
+            ? SillyTavern.getContext()
+            : null;
+    }
+
+    function getTodayStr() {
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    function getSettings() {
+        const ctx = getCtx();
+        if (!ctx) return JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+        const ext = ctx.extensionSettings;
+        if (!ext[EXT_KEY] || typeof ext[EXT_KEY] !== 'object') {
+            ext[EXT_KEY] = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+        }
+        const s = ext[EXT_KEY];
+        for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
+            if (s[k] === undefined) s[k] = JSON.parse(JSON.stringify(v));
+        }
+        if (s.rateVersion !== '2026-12') {
+            if (Number(s.usdToRmb) === 7.25) s.usdToRmb = 6.68;
+            s.rateVersion = '2026-12';
+        }
+        if (!s.stats || typeof s.stats !== 'object') {
+            s.stats = JSON.parse(JSON.stringify(DEFAULT_SETTINGS.stats));
+        }
+        const today = getTodayStr();
+        if (s.stats.todayDate !== today) {
+            s.stats.todayDate = today;
+            s.stats.todayUsd = 0;
+            s.stats.todaySavedUsd = 0;
+            s.stats.todayTurns = 0;
+            s.stats.todayHitTurns = 0;
+        }
+        if (!Array.isArray(s.history)) s.history = [];
+        return s;
+    }
+
+    function saveSettings() {
+        try {
+            const ctx = getCtx();
+            if (ctx && typeof ctx.saveSettingsDebounced === 'function') {
+                ctx.saveSettingsDebounced();
+            }
+        } catch {}
+    }
+
+    function fnv1aHash(str) {
+        let h = 0x811c9dc5;
+        for (let i = 0; i < str.length; i++) {
+            h ^= str.charCodeAt(i);
+            h = Math.imul(h, 0x01000193);
+        }
+        return (h >>> 0).toString(16).padStart(8, '0');
+    }
+
+    function escapeHtml(str) {
+        return String(str ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function fmtDuration(sec) {
+        sec = Math.max(0, Math.round(sec));
+        if (sec < 60) return `${sec}秒`;
+        const m = Math.floor(sec / 60);
+        const s = sec % 60;
+        if (m < 60) return s > 0 ? `${m}分${s}秒` : `${m}分钟`;
+        const h = Math.floor(m / 60);
+        const rm = m % 60;
+        return `${h}小时${rm}分`;
+    }
+
+    function fmtSec(ms) {
+        if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '-';
+        const s = ms / 1000;
+        return s < 10 ? `${s.toFixed(1)}s` : `${Math.round(s)}s`;
+    }
+
+    function extractContentText(content) {
+        if (typeof content === 'string') return content;
+        if (Array.isArray(content)) {
+            return content.map(part => {
+                if (typeof part === 'string') return part;
+                if (part?.type === 'text' && typeof part.text === 'string') return part.text;
+                if (part?.type === 'image_url') return '[image]';
+                return '';
+            }).join('\n');
+        }
+        return JSON.stringify(content || '');
+    }
+
+    function getActiveSourceName() {
+        return String(getCtx()?.chatCompletionSettings?.chat_completion_source || '').toLowerCase() || 'default';
+    }
+
+    function getActiveModelName() {
+        const oai = getCtx()?.chatCompletionSettings;
+        if (!oai) return '';
+        const src = String(oai.chat_completion_source || '').toLowerCase();
+        if (src === 'makersuite' || src === 'vertexai') return String(oai.google_model || oai.vertexai_model || '');
+        if (src === 'claude') return String(oai.claude_model || '');
+        if (src === 'deepseek') return String(oai.deepseek_model || '');
+        if (src === 'openrouter') return String(oai.openrouter_model || '');
+        if (src === 'custom') return String(oai.custom_model || '');
+        if (src === 'openai') return String(oai.openai_model || '');
+        return String(oai.google_model || oai.openai_model || oai.custom_model || oai.claude_model || '');
+    }
+
+    function isGeminiModel(model, source = '') {
+        const m = String(model || '').toLowerCase();
+        const s = String(source || '').toLowerCase();
+        if (m) return /gemini/i.test(m);
+        return s === 'makersuite' || s === 'vertexai';
+    }
+
+    function isGemini4ThinkingModel(model) {
+        const m = String(model || '');
+        if (/-(?:image|tts|live|audio|embedding)\b/i.test(m)) return false;
+        return /(?:^|[/:])gemini-4/i.test(m) || /gemini-4/i.test(m);
+    }
+
+    function isExplicitReasoningModel(model) {
+        const m = String(model || '');
+        return /deepseek-reasoner|deepseek-r1|\bqwq\b|(?:^|[/:])o[134](?:-|$)|\bthinking\b/i.test(m);
+    }
+
+    function shouldMonitorModel(model, source, settings) {
+        if (!settings?.enabled) return false;
+        if (settings.geminiOnlyMode && !isGeminiModel(model, source)) return false;
+        return true;
+    }
+
+    function getEffectiveMultiplier(source, settings) {
+        const src = String(source || getActiveSourceName() || 'default').toLowerCase();
+        const map = settings?.multiplierBySource;
+        if (map && typeof map === 'object' && typeof map[src] === 'number' && map[src] > 0) {
+            return map[src];
+        }
+        return Math.max(0.01, Number(settings?.priceMultiplier || 1.0));
+    }
+
+    function getPricing(model, promptTokens, settings, source = '') {
+        const m = String(model || '');
+        const mult = getEffectiveMultiplier(source, settings);
+        const found = MODEL_PRICING.find(p => p.match.test(m));
+        let inRate = (found ? found.inRate : Number(settings.defaultInRate || 3.0)) * mult;
+        let cacheRate = (found ? found.cacheRate : Number(settings.defaultCacheRate || 0.15)) * mult;
+        let outRate = (found ? found.outRate : Number(settings.defaultOutRate || 15.0)) * mult;
+        const over200k = Boolean(found && found.over200kMult > 1 && promptTokens > 200000);
+        if (over200k) {
+            inRate *= found.over200kMult;
+            cacheRate *= found.over200kMult;
+            outRate *= found.over200kMult;
+        }
+        return {
+            inRate,
+            cacheRate,
+            outRate,
+            mult,
+            over200k,
+            defaultTtlSec: found ? found.defaultTtlSec : 420,
+            label: found ? found.label : (m || 'Unknown'),
+        };
+    }
+
+    function getCurrentChatKey() {
+        const ctx = getCtx();
+        if (!ctx) return 'unknown';
+        const cid = ctx.characterId ?? ctx.groupId ?? 'none';
+        const chatId = ctx.chatId ?? '';
+        return `${cid}::${chatId}`;
+    }
+
+    function resolveActivePromptOrder(oai) {
+        const orders = Array.isArray(oai?.prompt_order) ? oai.prompt_order : [];
+        if (!orders.length) return { order: [], sourceId: null };
+        const by100001 = orders.find(po => po?.character_id === 100001);
+        if (by100001) return { order: by100001.order || [], sourceId: 100001 };
+        const by100000 = orders.find(po => po?.character_id === 100000);
+        if (by100000) return { order: by100000.order || [], sourceId: 100000 };
+        const cid = Number(getCtx()?.characterId);
+        if (Number.isFinite(cid)) {
+            const byChar = orders.find(po => po?.character_id === cid);
+            if (byChar) return { order: byChar.order || [], sourceId: cid };
+        }
+        return { order: orders[0]?.order || [], sourceId: orders[0]?.character_id ?? null };
+    }
+
+    function snapshotActivePresetState() {
+        const ctx = getCtx();
+        const oai = ctx?.chatCompletionSettings;
+        if (!oai) return { presetName: '', enabledMap: {} };
+        const presetName = String(oai.preset_settings_openai || '');
+        const pmap = {};
+        for (const p of (oai.prompts || [])) {
+            if (p && p.identifier) pmap[p.identifier] = p;
+        }
+        const { order } = resolveActivePromptOrder(oai);
+        const enabledMap = {};
+        for (const item of order) {
+            if (item && item.enabled && pmap[item.identifier] && !pmap[item.identifier].marker) {
+                enabledMap[item.identifier] = pmap[item.identifier].name || item.identifier;
+            }
+        }
+        return { presetName, enabledMap };
+    }
+
+    function computeLastMsgHash(messages) {
+        if (!Array.isArray(messages) || !messages.length) return '';
+        const last = messages[messages.length - 1];
+        return fnv1aHash(`${last?.role || ''}:${extractContentText(last?.content).slice(0, 80)}`);
+    }
+
+    function buildRequestSnapshot(data) {
+        const messages = Array.isArray(data?.messages) ? data.messages : [];
+        const model = String(data?.model || getActiveModelName() || '');
+        const source = String(data?.chat_completion_source || getCtx()?.chatCompletionSettings?.chat_completion_source || '');
+        const reqType = String(data?.type || 'normal').toLowerCase();
+        const hasJsonSchema = Boolean(data?.json_schema || data?.response_format);
+        const isMainType = !hasJsonSchema && (reqType === 'normal' || reqType === 'swipe' || reqType === 'continue' || reqType === '');
+
+        // Collect leading system messages (mirrors convertGooglePrompt when use_sysprompt=true)
+        const sysParts = [];
+        let firstNonSysIdx = 0;
+        for (let i = 0; i < messages.length; i++) {
+            const msg = messages[i];
+            if (msg && msg.role === 'system') {
+                sysParts.push(extractContentText(msg.content));
+                firstNonSysIdx = i + 1;
+            } else {
+                break;
+            }
+        }
+        const sysText = sysParts.join('\n\n');
+        const c0Msg = messages[firstNonSysIdx];
+        const c0Text = c0Msg ? extractContentText(c0Msg.content) : '';
+        const chatMsgCount = Math.max(0, messages.length - firstNonSysIdx);
+        const chatMsgs = [];
+        let chatBodyChars = 0;
+        let tailSysChars = 0;
+        for (let i = firstNonSysIdx; i < messages.length; i++) {
+            const m = messages[i];
+            const txt = m ? extractContentText(m.content) : '';
+            chatBodyChars += txt.length;
+            chatMsgs.push({
+                role: String(m?.role || 'unknown'),
+                len: txt.length,
+                hash: fnv1aHash(txt),
+                preview: txt.slice(0, 60).replace(/\s+/g, ' '),
+            });
+        }
+        // Estimate trailing post-chatHistory rules (trailing system messages or final instruction tail)
+        for (let i = chatMsgs.length - 1; i >= 0; i--) {
+            if (chatMsgs[i].role === 'system') tailSysChars += chatMsgs[i].len;
+            else if (i === chatMsgs.length - 1 && chatMsgs[i].role === 'user' && chatMsgs[i].len > 200) {
+                tailSysChars += chatMsgs[i].len;
+            } else {
+                break;
+            }
+        }
+
+        const { presetName, enabledMap } = snapshotActivePresetState();
+        const chatKey = getCurrentChatKey();
+
+        return {
+            ts: Date.now(),
+            chatKey,
+            model,
+            source,
+            reqType,
+            isMainType,
+            presetName,
+            enabledMap,
+            sysText,
+            sysLen: sysText.length,
+            chatBodyChars,
+            tailSysChars,
+            sysHash: fnv1aHash(sysText),
+            c0Text: c0Text.slice(0, 600),
+            c0Hash: fnv1aHash(c0Text),
+            chatMsgs,
+            chatMsgCount,
+            totalMsgCount: messages.length,
+            lastMsgHash: computeLastMsgHash(messages),
+            okLockMode: 'off',
+        };
+    }
+
+    function findChatMidDiff(prevMsgs, currMsgs) {
+        if (!Array.isArray(prevMsgs) || !Array.isArray(currMsgs)) return null;
+        const checkLim = Math.min(Math.max(0, prevMsgs.length - 1), currMsgs.length);
+        for (let i = 0; i < checkLim; i++) {
+            const a = prevMsgs[i];
+            const b = currMsgs[i];
+            if (!a || !b) continue;
+            if (a.role !== b.role || a.hash !== b.hash) {
+                return { index: i, prev: a, curr: b };
+            }
+        }
+        return null;
+    }
+
+    // Non-destructive tail injection of Gemini 4 2-token "OK" lock (multimodal-safe, skips quiet/json_schema/non-G4)
+    function injectAutoOkLock(data, settings, isMainType) {
+        if (!settings.autoOkLock) return 'off';
+        if (!isMainType) return 'skipped_side_call';
+        const messages = data?.messages;
+        if (!Array.isArray(messages) || !messages.length) return 'off';
+        const model = String(data?.model || getActiveModelName() || '');
+        if (!isGemini4ThinkingModel(model)) return 'not_gemini4';
+
+        // Check if active preset already has an OK lock anywhere in the request
+        for (const msg of messages) {
+            const txt = extractContentText(msg?.content);
+            if (txt && OK_LOCK_REGEX.test(txt)) {
+                return 'preset_builtin';
+            }
+        }
+
+        // Attach to the VERY LAST non-assistant message (supports both string and multimodal array content!)
+        let targetIdx = -1;
+        for (let i = messages.length - 1; i >= 0; i--) {
+            if (messages[i] && messages[i].role !== 'assistant' && messages[i].content != null) {
+                targetIdx = i;
+                break;
+            }
+        }
+        if (targetIdx < 0) return 'skipped';
+
+        const target = messages[targetIdx];
+        if (typeof target.content === 'string') {
+            messages[targetIdx] = { ...target, content: target.content + OK_LOCK_TEXT };
+            return 'auto_injected';
+        }
+        if (Array.isArray(target.content)) {
+            const clonedParts = target.content.map(p => (p && typeof p === 'object' ? { ...p } : p));
+            clonedParts.push({ type: 'text', text: OK_LOCK_TEXT });
+            messages[targetIdx] = { ...target, content: clonedParts };
+            return 'auto_injected';
+        }
+        return 'skipped';
+    }
+
+    function findFirstDiff(a, b) {
+        const lim = Math.min(a.length, b.length);
+        let i = 0;
+        while (i < lim && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+        if (i === lim && a.length === b.length) return null;
+        const start = Math.max(0, i - 20);
+        return {
+            offset: i,
+            prevSnippet: a.slice(start, i + 45).replace(/\s+/g, ' '),
+            currSnippet: b.slice(start, i + 45).replace(/\s+/g, ' '),
+        };
+    }
+
+    function diagnoseCacheResult(currSnap, prevSnap, usage, pricing, settings) {
+        const { promptTokens, cachedTokens, thoughtsTokens } = usage;
+        const hitPct = promptTokens > 0 ? (cachedTokens / promptTokens) * 100 : 0;
+        const gapSec = prevSnap ? Math.max(0, Math.round((currSnap.ts - prevSnap.ts) / 1000)) : null;
+
+        const alerts = [];
+        const isReasoningModel = isExplicitReasoningModel(currSnap.model);
+        const canOfferOkLock = isGemini4ThinkingModel(currSnap.model) && thoughtsTokens > Number(settings.thoughtsWarnThreshold || 150) && !settings.autoOkLock;
+        if (!isReasoningModel && thoughtsTokens > Number(settings.thoughtsWarnThreshold || 150)) {
+            const extraRmb = ((thoughtsTokens / 1e6) * pricing.outRate * settings.usdToRmb).toFixed(2);
+            alerts.push(`🔴 隐藏思考偷跑 ${thoughtsTokens} tok（本楼多花约 ¥${extraRmb}，且拖慢首字速度）`);
+        }
+        if (pricing.over200k) {
+            alerts.push(`🔴 总输入超过 200K，已触发 2 倍长上下文计费！请立刻隐藏旧楼层或精简大总结`);
+        }
+
+        // Case 1: Strong cache hit (>= 70%)
+        if (hitPct >= 70) {
+            if (gapSec !== null && gapSec > (settings.stats.observedMaxHitGapSec || 0)) {
+                settings.stats.observedMaxHitGapSec = gapSec;
+            }
+            return {
+                level: alerts.length ? 'mid' : 'good',
+                code: 'HIT',
+                shortTag: '',
+                reason: `缓存健康命中 ${hitPct.toFixed(1)}%${gapSec !== null ? `（距上楼 ${fmtDuration(gapSec)}）` : ''}`,
+                fixTip: '保持不改预设开关，在保活倒计时内继续聊即可持续吃满高额缓存折扣。',
+                diffSnippet: '',
+                diffMeta: '',
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        // Case 2: Partial cache hit (20% ~ 69%)
+        if (hitPct >= 20) {
+            let reason = `部分命中 ${hitPct.toFixed(1)}%`;
+            let shortTag = '中段变动';
+            let fixTip = '常见于记忆插件深度注入偏移（如重生成后错位）、刚总结/隐藏楼层或世界书中段插入；可复制诊断包排查。';
+            let diffSnippet = '';
+            let diffMeta = '';
+            if (prevSnap && currSnap.sysHash === prevSnap.sysHash) {
+                const midDiff = findChatMidDiff(prevSnap.chatMsgs, currSnap.chatMsgs);
+                if (currSnap.c0Hash !== prevSnap.c0Hash) {
+                    shortTag = '历史开头变动';
+                    reason = `前置预设命中，但聊天记录开头变动（大概率刚更新/精简了大总结或隐藏了旧楼层）`;
+                    diffMeta = `chat[0] hash changed (${prevSnap.c0Hash} -> ${currSnap.c0Hash})`;
+                } else if (midDiff) {
+                    shortTag = `第${midDiff.index + 1}条中段位移`;
+                    reason = `前置预设命中 ${hitPct.toFixed(1)}%，但对话第 ${midDiff.index + 1} 条（role=${midDiff.curr.role}，${midDiff.curr.len}字）发生位移或变动`;
+                    diffMeta = `chat[${midDiff.index}] changed: (${midDiff.prev.role}, ${midDiff.prev.len}c, ${midDiff.prev.hash}) -> (${midDiff.curr.role}, ${midDiff.curr.len}c, ${midDiff.curr.hash})`;
+                    diffSnippet = `旧[${midDiff.index + 1}] (${midDiff.prev.role}, ${midDiff.prev.len}字): ${midDiff.prev.preview}...\n新[${midDiff.index + 1}] (${midDiff.curr.role}, ${midDiff.curr.len}字): ${midDiff.curr.preview}...`;
+                } else {
+                    reason = `前置预设命中 ${hitPct.toFixed(1)}%，中后段上下文重新计算（可能是闲置过久历史段被回收，或中段有注入偏移）`;
+                }
+            } else if (prevSnap) {
+                const diff = findFirstDiff(prevSnap.sysText || '', currSnap.sysText || '');
+                reason = diff
+                    ? `部分命中 ${hitPct.toFixed(1)}%（系统前缀第 ${diff.offset.toLocaleString()} 字起变动）`
+                    : `部分命中 ${hitPct.toFixed(1)}%（提示词中段出现变动）`;
+                if (diff) {
+                    diffMeta = `systemInstruction first diff at char ${diff.offset}`;
+                    diffSnippet = `旧: ...${diff.prevSnippet}...\n新: ...${diff.currSnippet}...`;
+                }
+            }
+            return {
+                level: alerts.length ? 'bad' : 'mid',
+                code: 'PARTIAL',
+                shortTag,
+                reason,
+                fixTip,
+                diffSnippet,
+                diffMeta,
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        // Case 3: Cache miss (< 20%, usually 0%)
+        if (promptTokens < 4096) {
+            return {
+                level: 'mid',
+                code: 'BELOW_MIN',
+                shortTag: '低于门槛',
+                reason: `总输入 ${promptTokens} tok 低于模型最低缓存门槛（约 4,096 tok），暂不触发缓存`,
+                fixTip: '等聊天长度超过 4K token 后会自动触发缓存。',
+                diffSnippet: '',
+                diffMeta: '',
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        if (!prevSnap) {
+            return {
+                level: alerts.length ? 'bad' : 'mid',
+                code: 'COLD_START',
+                shortTag: '第1楼暖机',
+                reason: `新会话/刷新后第 1 楼（暖机写入缓存轮）`,
+                fixTip: '首楼 0% 属正常暖机；不要改预设开关，下一楼起直接享受缓存折扣！',
+                diffSnippet: '',
+                diffMeta: '',
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        if (currSnap.presetName && prevSnap.presetName && currSnap.presetName !== prevSnap.presetName) {
+            return {
+                level: 'bad',
+                code: 'PRESET_SWITCHED',
+                shortTag: '切换了预设',
+                reason: `切换了预设：「${prevSnap.presetName}」→「${currSnap.presetName}」，前缀整体重算`,
+                fixTip: '切预设后的第 1 楼会重写缓存，稳住这套预设不改，下楼起即恢复命中。',
+                diffSnippet: '',
+                diffMeta: `preset switched`,
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        const prevIds = prevSnap.enabledMap || {};
+        const currIds = currSnap.enabledMap || {};
+        const turnedOn = [];
+        const turnedOff = [];
+        for (const [id, name] of Object.entries(currIds)) {
+            if (!prevIds[id]) turnedOn.push(name);
+        }
+        for (const [id, name] of Object.entries(prevIds)) {
+            if (!currIds[id]) turnedOff.push(name);
+        }
+        if (turnedOn.length || turnedOff.length) {
+            const parts = [];
+            if (turnedOn.length) parts.push(`开启了「${turnedOn.slice(0, 3).join(' / ')}」${turnedOn.length > 3 ? `等${turnedOn.length}项` : ''}`);
+            if (turnedOff.length) parts.push(`关闭了「${turnedOff.slice(0, 3).join(' / ')}」${turnedOff.length > 3 ? `等${turnedOff.length}项` : ''}`);
+            const firstName = turnedOn[0] || turnedOff[0] || '预设开关';
+            return {
+                level: 'bad',
+                code: 'PRESET_TOGGLE',
+                shortTag: `动了「${firstName.slice(0, 10)}」`,
+                reason: `预设开关变动：${parts.join('，')} → 前缀变化导致整段缓存重写`,
+                fixTip: '聊途中尽量别临时开关预设条目！常用功能常驻前置区吃缓存折扣，远比来回开关便宜。',
+                diffSnippet: '',
+                diffMeta: `toggled: +${turnedOn.length}/-${turnedOff.length}`,
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        if (currSnap.sysHash !== prevSnap.sysHash) {
+            const diff = findFirstDiff(prevSnap.sysText || '', currSnap.sysText || '');
+            const hint = diff
+                ? `前缀第 ${diff.offset.toLocaleString()} 字发生变动，导致整段缓存失效重写`
+                : '系统前缀文本变化（可能是世界书新触发、动态宏或编辑了角色卡/预设）';
+            return {
+                level: 'bad',
+                code: 'SYS_DIFF',
+                shortTag: diff ? `前缀第${diff.offset}字变动` : '前缀文本变动',
+                reason: hint,
+                fixTip: '若是时间/随机宏或高频变动世界书，建议挪到 chatHistory 之后。',
+                diffSnippet: diff ? `旧: ...${diff.prevSnippet}...\n新: ...${diff.currSnippet}...` : '',
+                diffMeta: diff ? `systemInstruction first diff at char ${diff.offset} (len ${prevSnap.sysLen} -> ${currSnap.sysLen})` : '',
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        if (currSnap.c0Hash !== prevSnap.c0Hash) {
+            const delta = currSnap.chatMsgCount - prevSnap.chatMsgCount;
+            const detail = delta > 6
+                ? `可见楼层突增 +${delta} 条（疑似取消隐藏了旧楼层）`
+                : `首条可见历史变动（疑似触发上下文滑窗裁剪或刚完成大总结）`;
+            return {
+                level: 'bad',
+                code: 'CHAT_HEAD_SHIFT',
+                shortTag: delta > 6 ? '楼层取消隐藏' : '滑窗/总结变动',
+                reason: `聊天记录开头变动：${detail}`,
+                fixTip: '若触发滑窗（每楼都在掉头），请及时做一次大总结并隐藏旧楼层，避免楼楼 0% 缓存！',
+                diffSnippet: '',
+                diffMeta: `c0 changed (${prevSnap.c0Hash} -> ${currSnap.c0Hash}), msgs ${prevSnap.chatMsgCount} -> ${currSnap.chatMsgCount}`,
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        const estTtl = pricing.defaultTtlSec || 480;
+        if (gapSec !== null && gapSec >= estTtl - 60) {
+            if (!settings.stats.observedMinTimeoutMissGapSec || gapSec < settings.stats.observedMinTimeoutMissGapSec) {
+                settings.stats.observedMinTimeoutMissGapSec = gapSec;
+            }
+            return {
+                level: 'mid',
+                code: 'IDLE_TIMEOUT',
+                shortTag: `闲置${Math.round(gapSec / 60)}分超时`,
+                reason: `闲置超时淘汰：前缀 100% 一致，但距上楼已过 ${fmtDuration(gapSec)}（超过约 ${Math.round(estTtl / 60)} 分钟保活窗口）`,
+                fixTip: '属于服务端正常回收；紧接着继续发下一楼就会立刻重新命中 85%+！',
+                diffSnippet: '',
+                diffMeta: `idle timeout ${gapSec}s`,
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        return {
+            level: 'mid',
+            code: 'SERVER_SHARD_MISS',
+            shortTag: '冷分片未命中',
+            reason: `服务端分片偶发未命中：前缀 100% 一致且仅隔 ${fmtDuration(gapSec || 0)}（隐式缓存路由到冷机器所致）`,
+            fixTip: '建议保持网络环境稳定，并在酒馆 config.yaml 开启 enableKeepAlive: true。',
+            diffSnippet: '',
+            diffMeta: `identical prefix, gap ${gapSec || 0}s`,
+            alerts,
+            canOfferOkLock,
+            gapSec,
+        };
+    }
+
+    function extractUsageFromObj(obj, acc) {
+        if (!obj || typeof obj !== 'object') return;
+        // 1. Google Gemini usageMetadata (candidatesTokenCount and thoughtsTokenCount are mutually exclusive!)
+        if (obj.usageMetadata && typeof obj.usageMetadata === 'object') {
+            const u = obj.usageMetadata;
+            acc.provider = 'gemini';
+            acc.reasoningIncludedInOutput = false;
+            if (typeof u.promptTokenCount === 'number') acc.promptTokens = u.promptTokenCount;
+            if (typeof u.cachedContentTokenCount === 'number') acc.cachedTokens = u.cachedContentTokenCount;
+            if (typeof u.thoughtsTokenCount === 'number') acc.thoughtsTokens = u.thoughtsTokenCount;
+            if (typeof u.candidatesTokenCount === 'number') acc.outputTokens = u.candidatesTokenCount;
+            if (obj.modelVersion) acc.model = obj.modelVersion;
+        }
+        // 2. Anthropic Claude streaming & non-streaming
+        if (obj.type === 'message_start' && obj.message?.usage) {
+            const u = obj.message.usage;
+            acc.provider = 'claude';
+            acc.reasoningIncludedInOutput = false;
+            const baseIn = Number(u.input_tokens || 0);
+            const cacheRead = Number(u.cache_read_input_tokens || 0);
+            const cacheCreate = Number(u.cache_creation_input_tokens || 0);
+            acc.promptTokens = baseIn + cacheRead + cacheCreate;
+            acc.cachedTokens = cacheRead;
+            acc.cacheCreateTokens = cacheCreate;
+            if (obj.message.model) acc.model = obj.message.model;
+        }
+        if (obj.type === 'message_delta' && obj.usage) {
+            acc.provider = 'claude';
+            if (typeof obj.usage.output_tokens === 'number') acc.outputTokens = obj.usage.output_tokens;
+        }
+        // 3. OpenAI / DeepSeek / OpenRouter / Claude non-streaming `usage`
+        if (obj.usage && typeof obj.usage === 'object' && obj.type !== 'message_delta') {
+            const u = obj.usage;
+            if (typeof u.input_tokens === 'number' && !u.prompt_tokens) {
+                acc.provider = 'claude';
+                acc.reasoningIncludedInOutput = false;
+                const cacheRead = Number(u.cache_read_input_tokens || 0);
+                const cacheCreate = Number(u.cache_creation_input_tokens || 0);
+                acc.promptTokens = Number(u.input_tokens || 0) + cacheRead + cacheCreate;
+                acc.cachedTokens = cacheRead;
+                acc.cacheCreateTokens = cacheCreate;
+                if (typeof u.output_tokens === 'number') acc.outputTokens = u.output_tokens;
+            } else {
+                if (!acc.provider) acc.provider = 'openai';
+                // OpenAI & DeepSeek completion_tokens ALREADY includes reasoning_tokens!
+                acc.reasoningIncludedInOutput = true;
+                if (typeof u.prompt_tokens === 'number') acc.promptTokens = u.prompt_tokens;
+                if (typeof u.completion_tokens === 'number') acc.outputTokens = u.completion_tokens;
+                const cached =
+                    u.prompt_tokens_details?.cached_tokens ??
+                    u.prompt_cache_hit_tokens ??
+                    u.cached_tokens ??
+                    null;
+                if (typeof cached === 'number') acc.cachedTokens = cached;
+                const reas =
+                    u.completion_tokens_details?.reasoning_tokens ??
+                    u.reasoning_tokens ??
+                    null;
+                if (typeof reas === 'number') acc.thoughtsTokens = reas;
+            }
+            if (obj.model) acc.model = obj.model;
+        }
+    }
+
+    function hasVisibleTextChunk(obj) {
+        if (!obj || typeof obj !== 'object') return false;
+        const parts = obj.candidates?.[0]?.content?.parts;
+        if (Array.isArray(parts) && parts.some(p => p && !p.thought && typeof p.text === 'string' && p.text.length > 0)) {
+            return true;
+        }
+        if (typeof obj.choices?.[0]?.delta?.content === 'string' && obj.choices[0].delta.content.length > 0) {
+            return true;
+        }
+        if (obj.type === 'content_block_delta' && obj.delta?.type === 'text_delta' && obj.delta?.text) {
+            return true;
+        }
+        return false;
+    }
+
+    async function consumeClonedResponse(clonedRes, reqSnap, startedAt, abortSignal) {
+        let reader = null;
+        const onAbort = () => {
+            try { reader?.cancel(); } catch {}
+        };
+        if (abortSignal) {
+            if (abortSignal.aborted) return;
+            abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        try {
+            const t0 = typeof startedAt === 'number' ? startedAt : performance.now();
+            const contentType = String(clonedRes.headers.get('content-type') || '').toLowerCase();
+            const acc = {
+                provider: '',
+                model: reqSnap?.model || '',
+                promptTokens: 0,
+                cachedTokens: 0,
+                cacheCreateTokens: 0,
+                thoughtsTokens: 0,
+                outputTokens: 0,
+                reasoningIncludedInOutput: false,
+                ttftMs: 0,
+                totalMs: 0,
+            };
+            let firstAnyChunkMs = 0;
+
+            if (contentType.includes('text/event-stream') && clonedRes.body) {
+                reader = clonedRes.body.getReader();
+                const decoder = new TextDecoder('utf-8');
+                let buf = '';
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    if (!firstAnyChunkMs) firstAnyChunkMs = Math.round(performance.now() - t0);
+                    buf += decoder.decode(value, { stream: true });
+                    const lines = buf.split('\n');
+                    buf = lines.pop() || '';
+                    for (const rawLine of lines) {
+                        const line = rawLine.trim();
+                        if (!line.startsWith('data:')) continue;
+                        const payload = line.slice(5).trim();
+                        if (!payload || payload === '[DONE]') continue;
+                        const needTextCheck = !acc.ttftMs;
+                        const hasUsageHint =
+                            payload.includes('usageMetadata') ||
+                            payload.includes('"usage"') ||
+                            payload.includes('message_start') ||
+                            payload.includes('message_delta');
+                        if (!needTextCheck && !hasUsageHint) continue;
+                        try {
+                            const parsed = JSON.parse(payload);
+                            if (needTextCheck && hasVisibleTextChunk(parsed)) {
+                                acc.ttftMs = Math.round(performance.now() - t0);
+                            }
+                            if (hasUsageHint) {
+                                extractUsageFromObj(parsed, acc);
+                            }
+                        } catch {}
+                    }
+                }
+                acc.totalMs = Math.round(performance.now() - t0);
+                if (!acc.ttftMs) acc.ttftMs = firstAnyChunkMs || acc.totalMs;
+            } else {
+                const txt = await clonedRes.text();
+                acc.totalMs = Math.round(performance.now() - t0);
+                acc.ttftMs = acc.totalMs;
+                let parsedDirect = false;
+                try {
+                    extractUsageFromObj(JSON.parse(txt), acc);
+                    parsedDirect = true;
+                } catch {}
+                if (!parsedDirect && txt.includes('data:')) {
+                    for (const rawLine of txt.split('\n')) {
+                        const line = rawLine.trim();
+                        if (!line.startsWith('data:')) continue;
+                        const payload = line.slice(5).trim();
+                        if (!payload || payload === '[DONE]') continue;
+                        try {
+                            extractUsageFromObj(JSON.parse(payload), acc);
+                        } catch {}
+                    }
+                }
+            }
+
+            if (acc.promptTokens <= 0 && acc.outputTokens <= 0) {
+                if (reqSnap?.isMainType) {
+                    runtime.noUsageStreak += 1;
+                    updateDashboardUI();
+                }
+                return;
+            }
+
+            runtime.noUsageStreak = 0;
+            finalizeUsageRecord(acc, reqSnap);
+        } catch (err) {
+            console.debug('[ST-CacheRadar] stream inspect skipped:', err);
+        } finally {
+            if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+        }
+    }
+
+    function computeBillableTokens(rec) {
+        const promptTokens = Number(rec.promptTokens || 0);
+        const cachedTokens = Number(rec.cachedTokens || 0);
+        const cacheCreateTokens = Number(rec.cacheCreateTokens || 0);
+        const uncachedTokens = Math.max(0, promptTokens - cachedTokens - cacheCreateTokens);
+        const thoughtsTokens = Number(rec.thoughtsTokens || 0);
+        const rawOutput = Number(rec.outputTokens || 0);
+        const visibleOutputTokens = rec.reasoningIncludedInOutput
+            ? Math.max(0, rawOutput - thoughtsTokens)
+            : rawOutput;
+        return { promptTokens, cachedTokens, cacheCreateTokens, uncachedTokens, visibleOutputTokens, thoughtsTokens };
+    }
+
+    function makeSlimRecord(rec) {
+        return {
+            ts: rec.ts,
+            model: rec.model,
+            provider: rec.provider,
+            promptTokens: rec.promptTokens,
+            cachedTokens: rec.cachedTokens,
+            cacheCreateTokens: rec.cacheCreateTokens || 0,
+            uncachedTokens: rec.uncachedTokens,
+            thoughtsTokens: rec.thoughtsTokens,
+            outputTokens: rec.outputTokens,
+            reasoningIncludedInOutput: Boolean(rec.reasoningIncludedInOutput),
+            hitPct: rec.hitPct,
+            usd: rec.usd,
+            savedUsd: rec.savedUsd,
+            over200k: rec.over200k,
+            sysHash: rec.sysHash,
+            okLockMode: rec.okLockMode,
+            ttftMs: rec.ttftMs || 0,
+            totalMs: rec.totalMs || 0,
+            isMainChatCall: Boolean(rec.isMainChatCall),
+            diagMeta: rec.diagMeta,
+            diag: {
+                level: rec.diag?.level || 'mid',
+                code: rec.diag?.code || 'UNKNOWN',
+                shortTag: rec.diag?.shortTag || '',
+                reason: rec.diag?.reason || '',
+                diffMeta: rec.diag?.diffMeta || '',
+                alerts: rec.diag?.alerts || [],
+                canOfferOkLock: Boolean(rec.diag?.canOfferOkLock),
+                gapSec: rec.diag?.gapSec ?? null,
+            },
+        };
+    }
+
+    function finalizeUsageRecord(acc, reqSnap) {
+        const settings = getSettings();
+        if (!settings.enabled) return;
+
+        const now = Date.now();
+        const model = acc.model || reqSnap?.model || getActiveModelName() || 'unknown';
+        const src = reqSnap?.source || getActiveSourceName();
+        if (!shouldMonitorModel(model, src, settings)) return;
+
+        const pricing = getPricing(model, acc.promptTokens, settings, src);
+        const bt = computeBillableTokens(acc);
+        const hitPct = bt.promptTokens > 0 ? (bt.cachedTokens / bt.promptTokens) * 100 : 0;
+
+        // Claude cache creation is ~1.25x input rate; OpenAI/DeepSeek reasoning already deducted from visibleOutputTokens
+        const usd = (
+            bt.uncachedTokens * pricing.inRate +
+            bt.cacheCreateTokens * pricing.inRate * 1.25 +
+            bt.cachedTokens * pricing.cacheRate +
+            (bt.visibleOutputTokens + bt.thoughtsTokens) * pricing.outRate
+        ) / 1e6;
+        const fullInputUsd = (
+            bt.promptTokens * pricing.inRate +
+            (bt.visibleOutputTokens + bt.thoughtsTokens) * pricing.outRate
+        ) / 1e6;
+        const savedUsd = Math.max(0, fullInputUsd - usd);
+
+        const snap = reqSnap || {
+            ts: now,
+            chatKey: getCurrentChatKey(),
+            model,
+            reqType: 'side',
+            isMainType: false,
+            presetName: getCtx()?.chatCompletionSettings?.preset_settings_openai || '',
+            enabledMap: {},
+            sysText: '',
+            sysLen: 0,
+            sysHash: '',
+            c0Hash: '',
+            chatMsgs: [],
+            chatMsgCount: 0,
+            okLockMode: 'off',
+        };
+        const scopeKey = `${snap.chatKey}::${model}`;
+        const prevSnap = runtime.lastSnapshotByScope.get(scopeKey) || null;
+
+        const isMainChatCall = Boolean(snap.isMainType && (snap.sysLen > 0 || snap.chatMsgCount > 0));
+        const diag = isMainChatCall
+            ? diagnoseCacheResult(snap, prevSnap, acc, pricing, settings)
+            : {
+                level: 'mid',
+                code: 'SIDE_CALL',
+                shortTag: '后台调用',
+                reason: `后台插件/总结/静默调用（类型：${snap.reqType || 'side'}，模型：${model}）`,
+                fixTip: '',
+                diffSnippet: '',
+                diffMeta: '',
+                alerts: [],
+                canOfferOkLock: false,
+                gapSec: null,
+            };
+
+        if (isMainChatCall) {
+            runtime.lastSnapshotByScope.set(scopeKey, snap);
+            runtime.lastTurnFinishedAt = now;
+            runtime.lastTurnModel = model;
+            runtime.lastTurnTtlSec = pricing.defaultTtlSec;
+        }
+
+        const record = {
+            ts: now,
+            model,
+            modelLabel: pricing.label,
+            provider: acc.provider || snap.source || 'api',
+            promptTokens: bt.promptTokens,
+            cachedTokens: bt.cachedTokens,
+            cacheCreateTokens: bt.cacheCreateTokens,
+            uncachedTokens: bt.uncachedTokens,
+            thoughtsTokens: bt.thoughtsTokens,
+            outputTokens: acc.outputTokens,
+            reasoningIncludedInOutput: Boolean(acc.reasoningIncludedInOutput),
+            hitPct: Number(hitPct.toFixed(1)),
+            usd: Number(usd.toFixed(6)),
+            savedUsd: Number(savedUsd.toFixed(6)),
+            over200k: pricing.over200k,
+            sysHash: snap.sysHash,
+            diagMeta: {
+                presetName: snap.presetName || '',
+                prevSysHash: prevSnap?.sysHash || '',
+                currSysHash: snap.sysHash || '',
+                prevSysLen: prevSnap?.sysLen || 0,
+                currSysLen: snap.sysLen || 0,
+                chatBodyChars: snap.chatBodyChars || 0,
+                tailSysChars: snap.tailSysChars || 0,
+                prevC0Hash: prevSnap?.c0Hash || '',
+                currC0Hash: snap.c0Hash || '',
+                prevChatMsgCount: prevSnap?.chatMsgCount || 0,
+                currChatMsgCount: snap.chatMsgCount || 0,
+            },
+            okLockMode: snap.okLockMode || 'off',
+            ttftMs: acc.ttftMs || 0,
+            totalMs: acc.totalMs || 0,
+            isMainChatCall,
+            diag,
+        };
+
+        // Update persistent stats (all stored in USD so exchange-rate edits update live!)
+        settings.stats.todayUsd += usd;
+        settings.stats.todaySavedUsd += savedUsd;
+        settings.stats.todayTurns += 1;
+        if (hitPct >= 50) settings.stats.todayHitTurns += 1;
+        settings.stats.totalUsd += usd;
+        settings.stats.totalSavedUsd += savedUsd;
+        settings.stats.totalTurns += 1;
+        if (hitPct >= 50) settings.stats.totalHitTurns += 1;
+
+        if (isMainChatCall) {
+            const snapBrief = {
+                model,
+                usd: record.usd,
+                thoughtsTokens: record.thoughtsTokens,
+                hitPct: record.hitPct,
+                promptTokens: record.promptTokens,
+                okLockMode: record.okLockMode,
+                ttftMs: record.ttftMs,
+                totalMs: record.totalMs,
+                ts: now,
+            };
+            const isBaselineCandidate = record.thoughtsTokens > Number(settings.thoughtsWarnThreshold || 150) || record.hitPct < 20;
+            if (isBaselineCandidate) {
+                const prevBase = settings.stats.baselineTurn;
+                const prevBaseUsd = Number(prevBase?.usd ?? (prevBase?.rmb ? prevBase.rmb / settings.usdToRmb : 0));
+                if (!prevBase || record.usd > prevBaseUsd || (record.thoughtsTokens > (prevBase.thoughtsTokens || 0) && record.thoughtsTokens > 300)) {
+                    settings.stats.baselineTurn = snapBrief;
+                }
+            }
+            const isOptCandidate = (record.hitPct >= 65 && record.thoughtsTokens <= Number(settings.thoughtsWarnThreshold || 150)) ||
+                (record.okLockMode === 'auto_injected' && record.thoughtsTokens <= 50);
+            if (isOptCandidate) {
+                const prevOpt = settings.stats.optimizedTurn;
+                const prevOptUsd = Number(prevOpt?.usd ?? (prevOpt?.rmb ? prevOpt.rmb / settings.usdToRmb : Infinity));
+                if (!prevOpt || record.usd <= prevOptUsd || record.hitPct > (prevOpt.hitPct || 0)) {
+                    settings.stats.optimizedTurn = snapBrief;
+                }
+            }
+        }
+
+        const slim = makeSlimRecord(record);
+        settings.history.unshift(slim);
+        if (settings.history.length > 30) settings.history.length = 30;
+        saveSettings();
+
+        runtime.lastRecord = record;
+        if (isMainChatCall) {
+            runtime.pendingAttachRecord = record;
+            // Wait for CHARACTER_MESSAGE_RENDERED; fallback timer only runs if rendered event already fired
+            setTimeout(() => tryAttachPendingRecord(null, true), 650);
+        }
+
+        updateDashboardUI();
+        updateFloatingChip();
+
+        if (settings.showAlertToast && typeof toastr !== 'undefined' && diag.alerts.length) {
+            toastr.warning(diag.alerts.join('<br>'), '账单雷达', { timeOut: 7000, escapeHtml: false });
+        }
+    }
+
+    function tryAttachPendingRecord(explicitMesId = null, isFallback = false) {
+        const record = runtime.pendingAttachRecord;
+        if (!record) return;
+        const ctx = getCtx();
+        const chat = ctx?.chat;
+        if (!Array.isArray(chat) || !chat.length) return;
+
+        let idx = typeof explicitMesId === 'number' ? explicitMesId : chat.length - 1;
+        while (idx >= 0 && chat[idx]?.is_user) idx--;
+        if (idx < 0 || !chat[idx]) return;
+
+        // Avoid overwriting an older turn's pill if fallback fired before the new AI bubble exists
+        const existingTs = chat[idx]?.extra?.cacheRadar?.ts || 0;
+        if (isFallback && existingTs && (record.ts - existingTs) > 2000 && idx < chat.length - 1) {
+            return;
+        }
+
+        const slim = makeSlimRecord(record);
+        chat[idx].extra = chat[idx].extra || {};
+        chat[idx].extra.cacheRadar = slim;
+
+        // Sync into active swipe_info so swiping left/right preserves per-swipe bills!
+        const swipeId = chat[idx].swipe_id;
+        if (Array.isArray(chat[idx].swipe_info) && typeof swipeId === 'number') {
+            chat[idx].swipe_info[swipeId] = chat[idx].swipe_info[swipeId] || {};
+            chat[idx].swipe_info[swipeId].extra = chat[idx].swipe_info[swipeId].extra || {};
+            chat[idx].swipe_info[swipeId].extra.cacheRadar = slim;
+        }
+
+        runtime.pendingAttachRecord = null;
+        renderPillForMessage(idx, record);
+        try {
+            if (typeof ctx.saveChat === 'function') {
+                Promise.resolve(ctx.saveChat()).catch(() => {});
+            }
+        } catch {}
+    }
+
+    function buildAgentDebugPrompt(rec, settings) {
+        const m = rec.diagMeta || {};
+        const d = rec.diag || {};
+        const includeRaw = Boolean(settings?.includeDebugSnippet);
+        const diffSection = includeRaw && d.diffSnippet
+            ? `- 首处差异原文片段（用户主动开启附带）：\n${d.diffSnippet}`
+            : `- 差异定位元信息（已脱敏，不含原文）：${d.diffMeta || '系统前缀哈希一致，请重点排查对话中段深度注入插件偏移、动态世界书插入或服务端分片/超时。'}`;
+
+        const lines = [
+            '我在 SillyTavern（酒馆）使用 API 时出现了缓存未完全命中，以下是「账单雷达 ST-CacheRadar」采集的前后两楼技术快照（默认已脱敏），请帮我定位前缀缓存中断原因并给出修复建议：',
+            '',
+            '【本次请求实测数据】',
+            `- 模型：${rec.model}（预设：${m.presetName || '未知'}）`,
+            `- 总输入：${rec.promptTokens} tok ｜ 命中缓存：${rec.cachedTokens} tok（${rec.hitPct}%）｜ 未命中：${rec.uncachedTokens} tok`,
+            `- 正文输出：${rec.outputTokens} tok ｜ 隐藏思考：${rec.thoughtsTokens} tok`,
+            rec.totalMs ? `- 首字耗时 / 完整耗时：${fmtSec(rec.ttftMs)} / ${fmtSec(rec.totalMs)}` : '',
+            d.gapSec != null ? `- 距上一楼间隔：${fmtDuration(d.gapSec)}` : '',
+            '',
+            '【前缀与消息队列指纹对比（上楼 → 本楼）】',
+            `- systemInstruction 哈希：${m.prevSysHash || '无'} (${m.prevSysLen || 0}字) → ${m.currSysHash || rec.sysHash || '无'} (${m.currSysLen || 0}字)`,
+            `- 对话首条(c0) 哈希：${m.prevC0Hash || '无'} → ${m.currC0Hash || '无'}`,
+            `- 可见对话消息数：${m.prevChatMsgCount || 0} → ${m.currChatMsgCount || 0}`,
+            `- 插件初步归因：[${d.code || 'UNKNOWN'}] ${d.reason || '无'}`,
+            diffSection,
+            '',
+            '【请帮我排查】',
+            '1. 根据命中 token 数与哈希对比，判断缓存是在 systemInstruction、对话开头还是对话中段断开；',
+            '2. 列出最可能的 1～2 个酒馆插件/预设/世界书原因及排查步骤。',
+        ].filter(Boolean);
+        return lines.join('\n');
+    }
+
+    function fmtRmbUsd(usd, settings, usdDigits = 2) {
+        const rate = Number(settings.usdToRmb || 6.68);
+        const u = Number(usd || 0);
+        const rmbStr = `¥${(u * rate).toFixed(2)}`;
+        return settings.showUsd ? `${rmbStr} ($${u.toFixed(usdDigits)})` : rmbStr;
+    }
+
+    function getTurnUsd(turn, settings) {
+        if (!turn) return 0;
+        if (typeof turn.usd === 'number') return turn.usd;
+        const rate = Number(settings.usdToRmb || 6.68);
+        return typeof turn.rmb === 'number' ? turn.rmb / rate : 0;
+    }
+
+    function buildCostBreakdownHtml(rec, settings) {
+        const rate = Number(settings.usdToRmb || 6.68);
+        const pricing = getPricing(rec.model, rec.promptTokens, settings);
+        const bt = computeBillableTokens(rec);
+        const cacheRmb = (bt.cachedTokens * pricing.cacheRate / 1e6) * rate;
+        const uncachedRmb = ((bt.uncachedTokens * pricing.inRate + bt.cacheCreateTokens * pricing.inRate * 1.25) / 1e6) * rate;
+        const outRmb = (bt.visibleOutputTokens * pricing.outRate / 1e6) * rate;
+        const thinkRmb = (bt.thoughtsTokens * pricing.outRate / 1e6) * rate;
+        const total = Math.max(0.0001, cacheRmb + uncachedRmb + outRmb + thinkRmb);
+
+        const pct = v => Math.max(0, Math.round((v / total) * 100));
+        const parts = [
+            { key: 'out', label: '正文输出', val: outRmb, p: pct(outRmb), cls: 'stcr-seg-out', color: '#a78bfa' },
+            { key: 'in', label: '未命中输入', val: uncachedRmb, p: pct(uncachedRmb), cls: 'stcr-seg-in', color: '#fbbf24' },
+            { key: 'cache', label: '缓存输入', val: cacheRmb, p: pct(cacheRmb), cls: 'stcr-seg-cache', color: '#34d399' },
+            { key: 'think', label: '隐藏思考', val: thinkRmb, p: pct(thinkRmb), cls: 'stcr-seg-think', color: '#f87171' },
+        ];
+        const top = [...parts].sort((a, b) => b.val - a.val)[0];
+        const segsHtml = parts
+            .filter(x => x.val > 0.0001)
+            .map(x => `<div class="${x.cls}" style="width:${(x.val / total * 100).toFixed(1)}%" title="${x.label} ¥${x.val.toFixed(2)}"></div>`)
+            .join('');
+        const legendHtml = parts
+            .filter(x => x.val >= 0.004 || x.key === 'out' || x.key === 'cache')
+            .map(x => `<span class="stcr-bd-item"><span class="stcr-bd-dot" style="background:${x.color}"></span>${x.label} ¥${x.val.toFixed(2)} (${x.p}%)</span>`)
+            .join('');
+
+        return `
+        <div class="stcr-breakdown">
+            <div class="stcr-bd-head">
+                <b>💰 本楼费用分布</b>
+                <span style="opacity:0.8;">最大开销：${top.label} (${top.p}%)</span>
+            </div>
+            <div class="stcr-bd-bar">${segsHtml}</div>
+            <div class="stcr-bd-legend">${legendHtml}</div>
+        </div>`;
+    }
+
+    function buildPillHtml(rec) {
+        const settings = getSettings();
+        const rate = Number(settings.usdToRmb || 6.68);
+        const liveUsd = getTurnUsd(rec, settings);
+        const liveSavedUsd = Number(rec.savedUsd ?? (rec.savedRmb ? rec.savedRmb / rate : 0));
+        const liveFullUsd = liveUsd + liveSavedUsd;
+        const liveRmb = liveUsd * rate;
+        const liveSavedRmb = liveSavedUsd * rate;
+        const liveFullRmb = liveFullUsd * rate;
+
+        const levelCls = `stcr-${rec.diag?.level || 'mid'}`;
+        const hitText = rec.cachedTokens > 0
+            ? `缓存 <b>${rec.hitPct.toFixed(1)}%</b>`
+            : `缓存 <b>0%</b>`;
+        const saveHtml = liveSavedRmb >= 0.01
+            ? `<span class="stcr-save">(省 ¥${liveSavedRmb.toFixed(2)})</span>`
+            : '';
+        const shortTagHtml = rec.diag?.shortTag
+            ? `<span class="stcr-short-tag ${rec.diag.level === 'mid' ? 'stcr-tag-mid' : ''}">${escapeHtml(rec.diag.shortTag)}</span>`
+            : '';
+        const thoughtWarn = !isExplicitReasoningModel(rec.model) && rec.thoughtsTokens > Number(settings.thoughtsWarnThreshold || 150);
+        const lockBadge = rec.okLockMode === 'auto_injected' ? ' 🔒' : '';
+        const thoughtHtml = thoughtWarn
+            ? `<span class="stcr-warn-tag">🔴 隐藏思考 ${rec.thoughtsTokens}</span>`
+            : `<span>思考 ${rec.thoughtsTokens}${lockBadge}</span>`;
+        const overHtml = rec.over200k ? `<span class="stcr-sep">·</span><span class="stcr-warn-tag">🔴 &gt;200K双倍</span>` : '';
+        const origPriceHtml = (liveFullRmb > liveRmb + 0.05)
+            ? `<span class="stcr-orig-price">¥${liveFullRmb.toFixed(2)}</span>`
+            : '';
+        const pillPriceText = settings.showUsd
+            ? `¥${liveRmb.toFixed(2)} <span style="opacity:0.75;font-weight:500;">($${liveUsd.toFixed(3)})</span>`
+            : `¥${liveRmb.toFixed(2)}`;
+        const timingPillHtml = rec.totalMs > 0
+            ? `<span class="stcr-sep">·</span><span title="首字耗时 / 完整响应耗时">⏱ ${fmtSec(rec.ttftMs)}/${fmtSec(rec.totalMs)}</span>`
+            : '';
+        const bt = computeBillableTokens(rec);
+        const tokPerSec = rec.totalMs > 0 && bt.visibleOutputTokens > 0
+            ? `（约 ${Math.round(bt.visibleOutputTokens / (rec.totalMs / 1000))} tok/s）`
+            : '';
+        const timingDetailRow = rec.totalMs > 0
+            ? `<div class="stcr-detail-row"><span class="stcr-detail-label">首字 / 完整耗时</span><span class="stcr-detail-val">${fmtSec(rec.ttftMs)} / ${fmtSec(rec.totalMs)}${tokPerSec}</span></div>`
+            : '';
+
+        const reasonOk = rec.diag?.code === 'HIT';
+        const fixTipHtml = rec.diag?.fixTip
+            ? `<div class="stcr-tip-line">💡 <b>建议：</b>${escapeHtml(rec.diag.fixTip)}</div>`
+            : '';
+        const alertsHtml = (rec.diag?.alerts || []).map(a => `<div class="stcr-reason-box">${escapeHtml(a)}</div>`).join('');
+        const okLockCtaHtml = (rec.diag?.canOfferOkLock && !settings.autoOkLock)
+            ? `<button type="button" class="stcr-inline-cta" data-stcr-enable-lock="1">🔒 一键开启 Gemini 4「OK」省思考锁</button>`
+            : '';
+        const copyDiagCtaHtml = (!reasonOk && rec.diag?.code !== 'BELOW_MIN')
+            ? `<button type="button" class="stcr-inline-cta stcr-cta-blue" data-stcr-copy-diag="1">🤖 复制 AI 排障诊断包</button>`
+            : '';
+        const advCtaHtml = `<button type="button" class="stcr-inline-cta stcr-cta-blue" data-stcr-open-adv="1">📊 Token 拆分图</button>`;
+        const ctaRowHtml = `<div class="stcr-cta-row">${advCtaHtml}${okLockCtaHtml}${copyDiagCtaHtml}</div>`;
+        const diffHtml = rec.diag?.diffSnippet
+            ? `<div class="stcr-diff-snippet">${escapeHtml(rec.diag.diffSnippet).replace(/\n/g, '<br>')}</div>`
+            : '';
+
+        let compareHtml = '';
+        const base = settings.stats?.baselineTurn;
+        const baseUsd = getTurnUsd(base, settings);
+        if (base && rec.isMainChatCall && baseUsd > liveUsd + 0.03 && rec.hitPct >= 65) {
+            const dropPct = Math.round(((baseUsd - liveUsd) / baseUsd) * 100);
+            const tDiff = base.thoughtsTokens > 200 && rec.thoughtsTokens <= 50
+                ? ` ｜ 隐藏思考 ${base.thoughtsTokens} → ${rec.thoughtsTokens} tok`
+                : '';
+            compareHtml = `<div class="stcr-reason-box stcr-reason-ok"><b>✨ 优化前后对比：</b>单楼 ${fmtRmbUsd(baseUsd, settings, 2)} → <b>${fmtRmbUsd(liveUsd, settings, 2)}</b>（直降 ${dropPct}%${tDiff}）</div>`;
+        }
+
+        const lockRowText = rec.okLockMode === 'auto_injected'
+            ? '插件自动注入（未改原预设）'
+            : rec.okLockMode === 'preset_builtin'
+                ? '原预设自带'
+                : '未开启';
+
+        return `
+        <div class="stcr-pill-wrap" data-stcr="1">
+            <div class="stcr-pill ${levelCls}" title="点击展开详细账单与缓存诊断">
+                <span class="stcr-dot"></span>
+                <span>⚡ ${hitText} ${saveHtml}</span>
+                ${shortTagHtml}
+                <span class="stcr-sep">·</span>
+                ${thoughtHtml}
+                ${overHtml}
+                ${timingPillHtml}
+                <span class="stcr-sep">·</span>
+                <span>${origPriceHtml}<span class="stcr-cost">${pillPriceText}</span></span>
+            </div>
+            <div class="stcr-detail">
+                ${buildCostBreakdownHtml(rec, settings)}
+                <div class="stcr-detail-row"><span class="stcr-detail-label">模型 / OK 思考锁</span><span class="stcr-detail-val">${escapeHtml(rec.model)} ｜ ${lockRowText}</span></div>
+                ${timingDetailRow}
+                <div class="stcr-detail-row"><span class="stcr-detail-label">总输入 / 命中缓存</span><span class="stcr-detail-val">${rec.promptTokens.toLocaleString()} / ${rec.cachedTokens.toLocaleString()} (${rec.hitPct.toFixed(1)}%)</span></div>
+                <div class="stcr-detail-row"><span class="stcr-detail-label">未命中普通输入</span><span class="stcr-detail-val">${rec.uncachedTokens.toLocaleString()} tok</span></div>
+                <div class="stcr-detail-row"><span class="stcr-detail-label">正文输出 / 隐藏思考</span><span class="stcr-detail-val">${bt.visibleOutputTokens.toLocaleString()} / ${rec.thoughtsTokens.toLocaleString()} tok</span></div>
+                <div class="stcr-detail-row"><span class="stcr-detail-label">无缓存原价 → 实付</span><span class="stcr-detail-val">¥${liveFullRmb.toFixed(2)} → <b>${fmtRmbUsd(liveUsd, settings, 4)}</b>（省 ${fmtRmbUsd(liveSavedUsd, settings, 3)}）</span></div>
+                <div class="stcr-reason-box ${reasonOk ? 'stcr-reason-ok' : ''}">
+                    <b>${reasonOk ? '✅ 缓存诊断：' : '🔍 失效原因：'}</b>${escapeHtml(rec.diag?.reason || '暂无')}
+                    ${fixTipHtml}
+                    ${diffHtml}
+                </div>
+                ${compareHtml}
+                ${alertsHtml}
+                ${ctaRowHtml}
+            </div>
+        </div>`;
+    }
+
+    function renderPillForMessage(mesId, rec) {
+        const settings = getSettings();
+        if (!settings.enabled || !settings.showMessagePill || !rec) return;
+        const mesEl = document.querySelector(`.mes[mesid="${mesId}"]`);
+        if (!mesEl) return;
+        const textEl = mesEl.querySelector('.mes_text');
+        if (!textEl) return;
+
+        mesEl.querySelectorAll('.stcr-pill-wrap[data-stcr="1"]').forEach(n => n.remove());
+        const wrapper = document.createElement('div');
+        wrapper.innerHTML = buildPillHtml(rec).trim();
+        const node = wrapper.firstElementChild;
+        if (!node) return;
+
+        const pill = node.querySelector('.stcr-pill');
+        const detail = node.querySelector('.stcr-detail');
+        if (pill && detail) {
+            pill.addEventListener('click', (e) => {
+                e.stopPropagation();
+                detail.classList.toggle('stcr-open');
+            });
+            detail.addEventListener('click', (e) => e.stopPropagation());
+        }
+        const ctaBtn = node.querySelector('[data-stcr-enable-lock="1"]');
+        if (ctaBtn) {
+            ctaBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const s = getSettings();
+                s.autoOkLock = true;
+                saveSettings();
+                const chk = document.getElementById('stcr-opt-oklock');
+                if (chk) chk.checked = true;
+                updateDashboardUI();
+                ctaBtn.textContent = '✅ 已开启 OK 锁（下楼生效）';
+                ctaBtn.disabled = true;
+                if (typeof toastr !== 'undefined') {
+                    toastr.success('已开启自动「OK」思考锁（仅 Gemini 4 生效，不改原预设）', '账单雷达');
+                }
+            });
+        }
+        const copyDiagBtn = node.querySelector('[data-stcr-copy-diag="1"]');
+        if (copyDiagBtn) {
+            copyDiagBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                const s = getSettings();
+                const promptText = buildAgentDebugPrompt(rec, s);
+                try {
+                    await navigator.clipboard.writeText(promptText);
+                    copyDiagBtn.textContent = s.includeDebugSnippet ? '✅ 已复制（含片段）' : '✅ 已复制（已脱敏）';
+                    if (typeof toastr !== 'undefined') toastr.success('已复制 AI 排障诊断包！', '账单雷达');
+                } catch {
+                    if (typeof toastr !== 'undefined') toastr.info(promptText, '账单雷达');
+                }
+            });
+        }
+        const openAdvBtn = node.querySelector('[data-stcr-open-adv="1"]');
+        if (openAdvBtn) {
+            openAdvBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                openAdvancedView(mesId, rec.ts);
+            });
+        }
+        textEl.insertAdjacentElement('afterend', node);
+    }
+
+    function clearAllRenderedPills() {
+        document.querySelectorAll('.stcr-pill-wrap[data-stcr="1"]').forEach(n => n.remove());
+    }
+
+    function renderAllSavedPillsInChat() {
+        const settings = getSettings();
+        if (!settings.enabled || !settings.showMessagePill) {
+            clearAllRenderedPills();
+            return;
+        }
+        const chat = getCtx()?.chat;
+        if (!Array.isArray(chat)) return;
+        for (let i = Math.max(0, chat.length - 40); i < chat.length; i++) {
+            const rec = chat[i]?.extra?.cacheRadar;
+            if (rec) renderPillForMessage(i, rec);
+        }
+    }
+
+    // Accurate read-only Preset Cache Hygiene Audit
+    function auditCurrentPreset() {
+        const ctx = getCtx();
+        const oai = ctx?.chatCompletionSettings;
+        const settings = getSettings();
+        if (!oai || !Array.isArray(oai.prompts)) {
+            return { score: 0, html: '未检测到当前 Chat Completion 预设。' };
+        }
+        const presetName = oai.preset_settings_openai || '当前预设';
+        const activeModel = getActiveModelName();
+        const isGemini = /gemini/i.test(activeModel) || String(oai.chat_completion_source || '') === 'makersuite';
+        const pmap = {};
+        for (const p of oai.prompts) {
+            if (p && p.identifier) pmap[p.identifier] = p;
+        }
+        const { order } = resolveActivePromptOrder(oai);
+
+        let seenChat = false;
+        let preChars = 0;
+        let postChars = 0;
+        let depthInjectCount = 0;
+        const cacheBusters = [];
+        const depthBusters = [];
+        const preNonSys = [];
+        let allEnabledText = '';
+
+        // Strictly dynamic macros that change across turns (static preset-assembly {{getvar::}} is NOT a false alarm!)
+        const dynamicMacroRe = /\{\{(?!\/\/)(random|roll|pick|time|date|isotime|isodate|datetimeformat|weekday|idle_duration|lastUserMessage|lastMessage|lastMessageId)(?:::|\s|\}\})/i;
+
+        for (const item of order) {
+            if (!item || !item.enabled) continue;
+            if (item.identifier === 'chatHistory') {
+                seenChat = true;
+                continue;
+            }
+            const pr = pmap[item.identifier];
+            if (!pr || pr.marker) continue;
+            const c = String(pr.content || '');
+            allEnabledText += '\n' + c;
+
+            // @D absolute in-chat depth injections sit INSIDE chatHistory regardless of list position
+            if (pr.injection_position === 1) {
+                depthInjectCount += 1;
+                const dm = c.match(dynamicMacroRe);
+                if (dm) depthBusters.push(`${pr.name || item.identifier} (@D${pr.injection_depth ?? 0}) → ${dm[0]}`);
+                continue;
+            }
+
+            if (!seenChat) {
+                preChars += c.length;
+                if (pr.role && pr.role !== 'system') {
+                    preNonSys.push(`${pr.name || item.identifier} (${pr.role})`);
+                }
+                const dm = c.match(dynamicMacroRe);
+                if (dm) {
+                    cacheBusters.push(`${pr.name || item.identifier} → ${dm[0]}`);
+                }
+            } else {
+                postChars += c.length;
+            }
+        }
+
+        let score = 100;
+        const findings = [];
+
+        if (isGemini && oai.use_sysprompt === false) {
+            score -= 15;
+            findings.push(`🔴 <b>未开启「使用系统提示词 (use_sysprompt)」</b>：Gemini 建议开启此项以将前置静态规则完整打包进 systemInstruction`);
+        }
+
+        if (cacheBusters.length) {
+            score -= 35;
+            findings.push(`🔴 <b>发现前置炸缓存动态宏</b>：${cacheBusters.slice(0, 3).map(escapeHtml).join('、')} — 建议关闭或移至 chatHistory 后`);
+        } else {
+            findings.push(`✅ 前置区（chatHistory 前）无随机/时间/变量炸缓存宏`);
+        }
+
+        if (depthBusters.length) {
+            score -= 10;
+            findings.push(`🟡 <b>发现 @D 深度注入动态宏</b>：${depthBusters.slice(0, 2).map(escapeHtml).join('、')} — 若深度靠前可能打断中段缓存`);
+        } else if (depthInjectCount > 0) {
+            findings.push(`ℹ️ 检测到 ${depthInjectCount} 条 @D 深度注入条目（不计入前置 systemInstruction）`);
+        }
+
+        if (preNonSys.length) {
+            score -= 15;
+            findings.push(`🟡 <b>chatHistory 前存在非 system 角色</b>：${preNonSys.slice(0, 3).map(escapeHtml).join('、')} — 可能截断 systemInstruction 打包`);
+        } else {
+            findings.push(`✅ chatHistory 前角色全部为 system，利于稳定打包前缀`);
+        }
+
+        const total = preChars + postChars;
+        const postPct = total > 0 ? (postChars / total) * 100 : 0;
+        if (postChars > 10000) {
+            score -= 25;
+            findings.push(`🔴 <b>后置未缓存区过胖</b>：chatHistory 后有 <b>${postChars.toLocaleString()} 字</b>（占 ${postPct.toFixed(0)}%），每楼全价重买！建议将纯静态大块前移到 chatHistory 前`);
+        } else if (postChars > 6000) {
+            score -= 10;
+            findings.push(`🟡 后置未缓存区偏大（${postChars.toLocaleString()} 字，占 ${postPct.toFixed(0)}%），可考虑把纯静态规则前移`);
+        } else {
+            findings.push(`✅ 前后配比优秀：前置可缓存 ${preChars.toLocaleString()} 字 ｜ 后置仅 ${postChars.toLocaleString()} 字`);
+        }
+
+        if (isGemini4ThinkingModel(activeModel) || isGemini) {
+            const hasPresetOkLock = OK_LOCK_REGEX.test(allEnabledText);
+            const hasPluginOkLock = Boolean(settings.autoOkLock);
+            const customBodyStr = String(oai.custom_include_body || '');
+            const hasOldBudget0 = /thinkingBudget["']?\s*:\s*0/i.test(allEnabledText + '\n' + customBodyStr);
+            if (hasPresetOkLock || hasPluginOkLock) {
+                findings.push(`✅ 已启用 Gemini 4 2-token "OK" 隐藏思考省钱锁（${hasPresetOkLock ? '原预设自带' : '插件自动尾注'}）`);
+            } else if (hasOldBudget0) {
+                score -= 20;
+                findings.push(`🔴 <b>检测到旧版 thinkingBudget: 0</b>：对 Gemini 4 往往无效，容易后台暗烧隐藏思考！建议开启上方「自动加 OK 思考锁」`);
+            } else if (isGemini4ThinkingModel(activeModel)) {
+                score -= 15;
+                findings.push(`🟡 未检测到 Gemini 4 隐藏思考锁（建议开启上方「自动加 OK 思考锁」防暗烧，不改原预设）`);
+            }
+        }
+
+        if (!oai.stream_openai) {
+            score -= 5;
+            findings.push(`🟡 当前「流式传输」为关闭状态：Google/Claude 非流式模式宿主不透传 usage，建议开启流式`);
+        }
+
+        score = Math.max(0, Math.min(100, score));
+        const badgeColor = score >= 85 ? '#34d399' : score >= 60 ? '#fbbf24' : '#f87171';
+        const html = `
+            <div style="margin-bottom:6px;">
+                <b>📋 预设体检：「${escapeHtml(presetName)}」</b>
+                <span style="float:right;font-weight:700;color:${badgeColor};">${score} / 100 分</span>
+            </div>
+            <div>${findings.map(f => `<div style="margin:3px 0;">${f}</div>`).join('')}</div>
+            <div style="margin-top:6px;opacity:0.65;font-size:11px;">纯只读体检，不修改任何预设文件</div>
+        `;
+        return { score, html };
+    }
+
+    function positionFloatingChip(chip) {
+        try {
+            const sheld = document.getElementById('form_sheld') || document.getElementById('send_form');
+            const h = sheld ? Math.round(sheld.getBoundingClientRect().height) : 76;
+            const bottomPx = Math.max(76, Math.min(220, h + 16));
+            chip.style.bottom = `${bottomPx}px`;
+        } catch {}
+    }
+
+    function updateFloatingChip() {
+        const settings = getSettings();
+        const chip = document.getElementById('stcr-floating-chip');
+        if (!chip) return;
+
+        if (!settings.enabled || !settings.showFloatingChip || !runtime.lastTurnFinishedAt || !shouldMonitorModel(getActiveModelName(), getActiveSourceName(), settings)) {
+            chip.classList.remove('stcr-visible');
+            return;
+        }
+
+        positionFloatingChip(chip);
+        const elapsedSec = Math.max(0, Math.floor((Date.now() - runtime.lastTurnFinishedAt) / 1000));
+        const estTtl = settings.stats.observedMinTimeoutMissGapSec > 180
+            ? Math.round(settings.stats.observedMinTimeoutMissGapSec * 0.85)
+            : (runtime.lastTurnTtlSec || 540);
+
+        chip.classList.add('stcr-visible');
+        chip.classList.remove('stcr-warm', 'stcr-cooling', 'stcr-cold');
+
+        let dot = '🟢';
+        let mainText = '';
+        let subText = '';
+        const rec = runtime.lastRecord;
+        const hitStr = rec ? `${rec.hitPct.toFixed(0)}%` : '缓存';
+
+        if (elapsedSec < estTtl * 0.7) {
+            chip.classList.add('stcr-warm');
+            dot = '🟢';
+            const leftMin = Math.max(1, Math.ceil((estTtl - elapsedSec) / 60));
+            mainText = `${leftMin}m`;
+            subText = hitStr;
+            chip.title = `缓存温热 · 距上楼 ${fmtDuration(elapsedSec)}（约剩 ${leftMin} 分）· 上楼命中 ${hitStr}（点击打开面板）`;
+        } else if (elapsedSec < estTtl * 1.15) {
+            chip.classList.add('stcr-cooling');
+            dot = '🟡';
+            mainText = `${Math.max(1, Math.round(elapsedSec / 60))}m`;
+            subText = '将过期';
+            chip.title = `缓存临近过期 · 已闲置 ${fmtDuration(elapsedSec)}（点击打开面板）`;
+        } else {
+            chip.classList.add('stcr-cold');
+            dot = '⚪';
+            const mins = Math.max(1, Math.round(elapsedSec / 60));
+            mainText = mins >= 60 ? `${Math.floor(mins / 60)}h` : `${mins}m`;
+            subText = '已清';
+            chip.title = `缓存可能已清 · 已闲置 ${fmtDuration(elapsedSec)}（点击打开面板）`;
+        }
+
+        chip.innerHTML = `
+            <span class="stcr-chip-close" data-stcr-close="1" title="关闭浮标（可在扩展面板重新开启）">×</span>
+            <div class="stcr-tile-main"><span style="font-size:10px;">${dot}</span><span>${mainText}</span></div>
+            <div class="stcr-tile-sub">${subText}</div>
+        `;
+    }
+
+    function updateDashboardUI() {
+        const settings = getSettings();
+        const st = settings.stats;
+        const oai = getCtx()?.chatCompletionSettings;
+
+        const elTodayCost = document.getElementById('stcr-kpi-today-cost');
+        const elTodaySave = document.getElementById('stcr-kpi-today-save');
+        const elTotalSave = document.getElementById('stcr-kpi-total-save');
+        const elHitRate = document.getElementById('stcr-kpi-hit-rate');
+        const elHealth = document.getElementById('stcr-health-strip');
+        const elStreamWarn = document.getElementById('stcr-stream-warn');
+        const elWarmth = document.getElementById('stcr-warmth-status');
+        const elLockCard = document.getElementById('stcr-lock-card');
+        const elCompare = document.getElementById('stcr-compare-card');
+        const elLastDiag = document.getElementById('stcr-last-diag');
+        const elRateBadge = document.getElementById('stcr-model-rate-info');
+
+        if (elTodayCost) elTodayCost.textContent = fmtRmbUsd(st.todayUsd, settings, 2);
+        if (elTodaySave) elTodaySave.textContent = fmtRmbUsd(st.todaySavedUsd, settings, 2);
+        if (elTotalSave) elTotalSave.textContent = fmtRmbUsd(st.totalSavedUsd, settings, 2);
+        if (elHitRate) {
+            const pct = st.totalTurns > 0 ? ((st.totalHitTurns / st.totalTurns) * 100).toFixed(0) : '0';
+            elHitRate.textContent = `${pct}% (${st.totalHitTurns}/${st.totalTurns})`;
+        }
+
+        if (elHealth) {
+            const recent = (settings.history || []).filter(r => r && r.isMainChatCall !== false).slice(0, 10).reverse();
+            const blocks = [];
+            for (let i = 0; i < 10; i++) {
+                const r = recent[i];
+                if (!r) {
+                    blocks.push(`<span class="stcr-hb" title="暂无"></span>`);
+                } else {
+                    const cls = r.hitPct >= 70 ? 'stcr-hb-good' : r.hitPct >= 20 ? 'stcr-hb-mid' : 'stcr-hb-bad';
+                    blocks.push(`<span class="stcr-hb ${cls}" title="${escapeHtml(r.model)} · 缓存 ${r.hitPct}% · ${fmtRmbUsd(getTurnUsd(r, settings), settings, 2)}"></span>`);
+                }
+            }
+            elHealth.title = '点击打开「高级视图：逐楼 Token 分布与费用拆分」';
+            elHealth.innerHTML = `<span><b>📶 近10楼缓存健康</b> <span style="opacity:0.65;font-size:10.5px;">点看拆分图 ↗</span></span><span class="stcr-health-blocks">${blocks.join('')}</span>`;
+        }
+
+        const activeModelNow = getActiveModelName() || runtime.lastRecord?.model || 'gemini-4-argon';
+        const activeSrcNow = getActiveSourceName();
+        const isG4Now = isGemini4ThinkingModel(activeModelNow);
+        const isGeminiNow = isGeminiModel(activeModelNow, activeSrcNow);
+
+        if (elStreamWarn) {
+            if (settings.geminiOnlyMode && !isGeminiNow) {
+                elStreamWarn.style.display = 'block';
+                elStreamWarn.textContent = `○ 已开启「仅对 Gemini 模型启用」：当前模型（${activeModelNow || activeSrcNow}）非 Gemini，账单雷达已自动静默，切回 Gemini 自动恢复。`;
+            } else if (oai && oai.stream_openai === false) {
+                elStreamWarn.style.display = 'block';
+                elStreamWarn.textContent = '⚠️ 当前「流式传输」已关闭：酒馆后端在非流式下会丢弃 Google/Claude 的 usage 字段，请开启流式以显示实时账单。';
+            } else if (runtime.noUsageStreak >= 2) {
+                elStreamWarn.style.display = 'block';
+                elStreamWarn.textContent = '⚠️ 连续多轮未收到接口返回的 usage 数据：部分中转站未转发缓存/用量字段，或需开启流式传输。';
+            } else {
+                elStreamWarn.style.display = 'none';
+            }
+        }
+
+        if (elRateBadge) {
+            const p = getPricing(activeModelNow, 0, settings, activeSrcNow);
+            const multInput = document.getElementById('stcr-opt-mult');
+            if (multInput && document.activeElement !== multInput && Number(multInput.value) !== p.mult) {
+                multInput.value = p.mult;
+            }
+            const multNote = p.mult !== 1 ? ` · 当前渠道(${activeSrcNow})倍率×${p.mult}` : ` · 渠道 ${activeSrcNow} (×1.0)`;
+            const reasonNote = isExplicitReasoningModel(activeModelNow) ? ' · 推理模型自动免报思考警报' : '';
+            elRateBadge.textContent = `当前模型：${p.label}（输入 $${p.inRate.toFixed(2)} / 缓存 $${p.cacheRate.toFixed(3)} / 输出 $${p.outRate.toFixed(2)} 每百万tok${multNote}${reasonNote}）`;
+        }
+
+        if (elLockCard) {
+            const isActiveLock = Boolean(settings.autoOkLock && isG4Now);
+            const isStandbyLock = Boolean(settings.autoOkLock && !isG4Now);
+            elLockCard.classList.toggle('stcr-lock-off', !settings.autoOkLock);
+            elLockCard.classList.toggle('stcr-lock-standby', isStandbyLock);
+            const stateEl = document.getElementById('stcr-oklock-state');
+            if (stateEl) {
+                if (isActiveLock) {
+                    stateEl.className = 'stcr-auto-badge stcr-badge-on';
+                    stateEl.textContent = '● 当前模型生效中';
+                } else if (isStandbyLock) {
+                    stateEl.className = 'stcr-auto-badge stcr-badge-standby';
+                    stateEl.textContent = '○ 非 Gemini 4 · 自动待机';
+                } else {
+                    stateEl.className = 'stcr-auto-badge stcr-badge-off';
+                    stateEl.textContent = '○ 已关闭';
+                }
+            }
+        }
+        if (elWarmth) {
+            const maxHit = st.observedMaxHitGapSec ? fmtDuration(st.observedMaxHitGapSec) : '待实测';
+            const minMiss = st.observedMinTimeoutMissGapSec ? fmtDuration(st.observedMinTimeoutMissGapSec) : '待实测';
+            const elapsed = runtime.lastTurnFinishedAt ? fmtDuration(Math.floor((Date.now() - runtime.lastTurnFinishedAt) / 1000)) : '尚未发消息';
+            elWarmth.innerHTML = `
+                <div><b>⏱ 缓存保活监测：</b>距上楼 <b>${elapsed}</b></div>
+                <div style="opacity:0.8;">自校准记录：最长成功命中间隔 <b>${maxHit}</b> ｜ 最短超时淘汰间隔 <b>${minMiss}</b></div>
+            `;
+        }
+        if (elCompare) {
+            const base = st.baselineTurn;
+            const opt = st.optimizedTurn;
+            const baseUsd = getTurnUsd(base, settings);
+            const optUsd = getTurnUsd(opt, settings);
+            if (base && opt && baseUsd > optUsd + 0.008) {
+                const dropPct = Math.round(((baseUsd - optUsd) / baseUsd) * 100);
+                const baseTime = base.totalMs ? `<div style="font-size:11px;opacity:0.75;">⏱ 首字 ${fmtSec(base.ttftMs)} / 共 ${fmtSec(base.totalMs)}</div>` : '';
+                const optTime = opt.totalMs ? `<div style="font-size:11px;opacity:0.85;">⏱ 首字 ${fmtSec(opt.ttftMs)} / 共 ${fmtSec(opt.totalMs)}</div>` : '';
+                elCompare.style.display = 'block';
+                elCompare.innerHTML = `
+                    <div><b>📊 优化前后实测对比</b> <span style="color:#34d399;font-weight:700;">单楼直降 ${dropPct}%</span></div>
+                    <div class="stcr-compare-grid">
+                        <div class="stcr-compare-col">
+                            <div style="opacity:0.65;font-size:11px;">优化前（基线楼）</div>
+                            <div><b>${fmtRmbUsd(baseUsd, settings, 2)}</b> / 楼</div>
+                            <div style="font-size:11px;opacity:0.8;">缓存 ${base.hitPct}% · 思考 ${base.thoughtsTokens}</div>
+                            ${baseTime}
+                        </div>
+                        <div class="stcr-compare-arrow">→</div>
+                        <div class="stcr-compare-col">
+                            <div style="color:#34d399;font-size:11px;">优化后（命中楼）</div>
+                            <div style="color:#34d399;"><b>${fmtRmbUsd(optUsd, settings, 2)}</b> / 楼</div>
+                            <div style="font-size:11px;opacity:0.85;">缓存 ${opt.hitPct}% · 思考 ${opt.thoughtsTokens}</div>
+                            ${optTime}
+                        </div>
+                    </div>
+                `;
+            } else {
+                const last = runtime.lastRecord || settings.history?.[0];
+                const lastUsd = getTurnUsd(last, settings);
+                const lastSavedUsd = Number(last?.savedUsd ?? 0);
+                if (last && lastSavedUsd > 0.008) {
+                    const fullUsd = lastUsd + lastSavedUsd;
+                    const dropPct = Math.round((lastSavedUsd / fullUsd) * 100);
+                    elCompare.style.display = 'block';
+                    elCompare.innerHTML = `
+                        <div><b>📊 本楼省钱对比</b> <span style="color:#34d399;font-weight:700;">立省 ${dropPct}% (${fmtRmbUsd(lastSavedUsd, settings, 2)})</span></div>
+                        <div style="margin-top:3px;opacity:0.85;">无缓存原价 ${fmtRmbUsd(fullUsd, settings, 2)} → 实付 <b>${fmtRmbUsd(lastUsd, settings, 2)}</b>（缓存 ${last.hitPct}% · 思考 ${last.thoughtsTokens} tok）</div>
+                    `;
+                } else {
+                    elCompare.style.display = 'none';
+                }
+            }
+        }
+        if (elLastDiag) {
+            const last = runtime.lastRecord || settings.history?.[0];
+            if (last && last.diag) {
+                const icon = last.diag.code === 'HIT' ? '✅' : '🔍';
+                const showDiagBtn = last.diag.code !== 'HIT' && last.diag.code !== 'BELOW_MIN';
+                elLastDiag.innerHTML = `
+                    <div><b>${icon} 最近一楼诊断（${escapeHtml(last.model)}）：</b>${escapeHtml(last.diag.reason)}</div>
+                    ${last.diag.fixTip ? `<div class="stcr-tip-line">💡 ${escapeHtml(last.diag.fixTip)}</div>` : ''}
+                    ${buildCostBreakdownHtml(last, settings)}
+                    ${showDiagBtn ? `<div class="stcr-cta-row"><button type="button" class="stcr-inline-cta stcr-cta-blue" id="stcr-btn-copy-last-diag">🤖 复制本楼 AI 排障诊断包</button></div>` : ''}
+                `;
+                document.getElementById('stcr-btn-copy-last-diag')?.addEventListener('click', async () => {
+                    const txt = buildAgentDebugPrompt(last, getSettings());
+                    try {
+                        await navigator.clipboard.writeText(txt);
+                        if (typeof toastr !== 'undefined') toastr.success('已复制本楼 AI 排障诊断包！', '账单雷达');
+                    } catch {
+                        if (typeof toastr !== 'undefined') toastr.info(txt, '账单雷达');
+                    }
+                });
+            } else {
+                elLastDiag.innerHTML = `<div style="opacity:0.78;">🔍 尚未收到新账单：历史旧回复不含 API 账单数据，<b>发送下一条新消息后</b>，每条 AI 回复正文下方会自动显示「账单胶囊」（下方开关可随时显示/隐藏）。</div>`;
+            }
+        }
+    }
+
+    // =========================================================================
+    // Advanced View Modal: Per-Turn Token & Cost Breakdown (v1.5.0)
+    // =========================================================================
+    function getActivePresetCharStats() {
+        const ctx = getCtx();
+        const oai = ctx?.chatCompletionSettings;
+        let preChars = 0;
+        let postChars = 0;
+        let wbChars = 0;
+        if (oai && Array.isArray(oai.prompts)) {
+            const pmap = {};
+            for (const p of oai.prompts) {
+                if (p && p.identifier) pmap[p.identifier] = p;
+            }
+            const { order } = resolveActivePromptOrder(oai);
+            let seenChat = false;
+            for (const it of order) {
+                if (!it || !it.enabled) continue;
+                if (it.identifier === 'chatHistory') { seenChat = true; continue; }
+                const pr = pmap[it.identifier];
+                if (!pr || pr.marker || pr.injection_position === 1) continue;
+                const len = String(pr.content || '').length;
+                if (!seenChat) preChars += len;
+                else postChars += len;
+            }
+        }
+        try {
+            const ch = ctx?.characters?.[ctx?.characterId];
+            const cb = ch?.data?.character_book?.entries;
+            const list = Array.isArray(cb) ? cb : (cb && typeof cb === 'object' ? Object.values(cb) : []);
+            for (const e of list) {
+                if (e && e.enabled !== false && e.disable !== true && e.constant) {
+                    wbChars += String(e.content || '').length;
+                }
+            }
+        } catch {}
+        return { preChars, postChars, wbChars };
+    }
+
+    function collectAdvancedTurns() {
+        const ctx = getCtx();
+        const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+        const fromChat = [];
+        for (let i = 0; i < chat.length; i++) {
+            const m = chat[i];
+            const rec = m?.extra?.cacheRadar;
+            if (!rec || rec.isMainChatCall === false) continue;
+            fromChat.push({
+                floor: i,
+                label: `#${i}`,
+                rec,
+                mes: String(m.mes || ''),
+                reasoning: String(m.extra?.reasoning || ''),
+            });
+        }
+        if (fromChat.length > 0) {
+            return fromChat.slice(-20);
+        }
+        const hist = (getSettings().history || [])
+            .filter(r => r && r.isMainChatCall !== false)
+            .slice(0, 20)
+            .reverse();
+        return hist.map((rec, idx) => ({
+            floor: null,
+            label: `T${idx + 1}`,
+            rec,
+            mes: '',
+            reasoning: '',
+        }));
+    }
+
+    function estimateTurnAnatomy(turn, settings) {
+        const rec = turn.rec;
+        const rate = Number(settings.usdToRmb || 6.68);
+        const pricing = getPricing(rec.model, rec.promptTokens, settings);
+        const bt = computeBillableTokens(rec);
+
+        const cacheRmb = (bt.cachedTokens * pricing.cacheRate / 1e6) * rate;
+        const uncachedRmb = ((bt.uncachedTokens * pricing.inRate + bt.cacheCreateTokens * pricing.inRate * 1.25) / 1e6) * rate;
+        const outRmb = (bt.visibleOutputTokens * pricing.outRate / 1e6) * rate;
+        const thinkRmb = (bt.thoughtsTokens * pricing.outRate / 1e6) * rate;
+        const totalRmb = Math.max(0.0001, cacheRmb + uncachedRmb + outRmb + thinkRmb);
+        const totalTok = Math.max(1, bt.promptTokens + bt.visibleOutputTokens + bt.thoughtsTokens);
+
+        const presetStats = getActivePresetCharStats();
+        const m = rec.diagMeta || {};
+        const ratio = 0.68; // empirical Gemini CN/EN token-per-char
+
+        // Input cached split: system prefix vs cached chat history/summary
+        const sysChars = m.currSysLen || (presetStats.preChars + presetStats.wbChars);
+        const estSysTok = sysChars > 0 ? Math.min(bt.promptTokens, Math.round(sysChars * ratio)) : 0;
+        const cachedSysTok = Math.min(bt.cachedTokens, estSysTok);
+        const cachedHistTok = Math.max(0, bt.cachedTokens - cachedSysTok);
+
+        // Input uncached split: post-chatHistory rules vs newly added turn/uncached remainder
+        const postChars = m.tailSysChars || presetStats.postChars;
+        const estPostTok = postChars > 0 ? Math.min(bt.uncachedTokens, Math.round(postChars * ratio)) : 0;
+        const uncachedNewTok = Math.max(0, bt.uncachedTokens - estPostTok);
+
+        // Output split: visible CoT (<blend>/reasoning) vs body (<content>) vs trailing menu/other
+        const mes = turn.mes || '';
+        const reasoning = turn.reasoning || '';
+        let outBodyTok = bt.visibleOutputTokens;
+        let outCotTok = 0;
+        let outMenuTok = 0;
+        if (mes.length > 0 || reasoning.length > 0) {
+            const blendMatch = !reasoning ? mes.match(/<blend>([\s\S]*?)<\/blend>/i) : null;
+            const cotChars = reasoning ? reasoning.length : (blendMatch ? blendMatch[0].length : 0);
+            const contentMatch = mes.match(/<content>([\s\S]*?)<\/content>/i);
+            const bodyChars = contentMatch
+                ? contentMatch[0].length
+                : Math.max(0, mes.length - (blendMatch ? blendMatch[0].length : 0));
+            const menuChars = contentMatch
+                ? Math.max(0, mes.length - contentMatch[0].length - (blendMatch ? blendMatch[0].length : 0))
+                : 0;
+            const sumChars = Math.max(1, cotChars + bodyChars + menuChars);
+            outCotTok = Math.round(bt.visibleOutputTokens * (cotChars / sumChars));
+            outMenuTok = Math.round(bt.visibleOutputTokens * (menuChars / sumChars));
+            outBodyTok = Math.max(0, bt.visibleOutputTokens - outCotTok - outMenuTok);
+        }
+
+        const rmbOf = (tok, perM) => (tok * perM / 1e6) * rate;
+        return {
+            pricing,
+            bt,
+            totalTok,
+            totalRmb,
+            cacheRmb,
+            uncachedRmb,
+            outRmb,
+            thinkRmb,
+            savedRmb: Number(rec.savedUsd || 0) * rate,
+            cachedSysTok,
+            cachedHistTok,
+            estPostTok,
+            uncachedNewTok,
+            outBodyTok,
+            outCotTok,
+            outMenuTok,
+            rmbOf,
+        };
+    }
+
+    function ensureAdvancedModal() {
+        let overlay = document.getElementById('stcr-adv-overlay');
+        if (overlay) return overlay;
+        overlay = document.createElement('div');
+        overlay.id = 'stcr-adv-overlay';
+        overlay.innerHTML = `
+            <div class="stcr-adv-modal" role="dialog" aria-label="Token 分布与费用拆分高级视图">
+                <div class="stcr-adv-topbar">
+                    <div>
+                        <div class="stcr-adv-title">📊 高级视图 · 每条请求 Token 分布与费用拆分</div>
+                        <div class="stcr-adv-csub" id="stcr-adv-meta">纯本地实测统计</div>
+                    </div>
+                    <button type="button" class="stcr-adv-close" id="stcr-adv-close" title="关闭">×</button>
+                </div>
+                <div id="stcr-adv-body"></div>
+            </div>
+        `;
+        overlay.addEventListener('click', (e) => {
+            if (e.target === overlay) overlay.classList.remove('stcr-open');
+        });
+        overlay.querySelector('#stcr-adv-close')?.addEventListener('click', () => {
+            overlay.classList.remove('stcr-open');
+        });
+        document.body.appendChild(overlay);
+        return overlay;
+    }
+
+    function openAdvancedView(focusFloor = null, focusTs = null) {
+        const overlay = ensureAdvancedModal();
+        const turns = collectAdvancedTurns();
+        const body = overlay.querySelector('#stcr-adv-body');
+        const metaEl = overlay.querySelector('#stcr-adv-meta');
+        if (!body) return;
+
+        if (!turns.length) {
+            if (metaEl) metaEl.textContent = '暂无已记录的主对话账单';
+            body.innerHTML = `<div class="stcr-adv-card" style="text-align:center;padding:24px 12px;color:#94a3b8;">发送 1 条新消息后，这里会自动展示每条请求的 Token 分布与费用拆分图。</div>`;
+            overlay.classList.add('stcr-open');
+            return;
+        }
+
+        let selectedIdx = turns.length - 1;
+        if (typeof focusFloor === 'number') {
+            const fi = turns.findIndex(t => t.floor === focusFloor);
+            if (fi >= 0) selectedIdx = fi;
+        } else if (focusTs) {
+            const ti = turns.findIndex(t => t.rec.ts === focusTs);
+            if (ti >= 0) selectedIdx = ti;
+        }
+        let chartMode = 'tok'; // 'tok' | 'rmb'
+
+        function renderAll() {
+            const settings = getSettings();
+            const selTurn = turns[selectedIdx];
+            const a = estimateTurnAnatomy(selTurn, settings);
+            const rec = selTurn.rec;
+            if (metaEl) {
+                metaEl.textContent = `当前聊天已采集 ${turns.length} 轮主对话 · 模型 ${rec.model} · 汇率 ${settings.usdToRmb}`;
+            }
+
+            const pTokC = (a.bt.cachedTokens / a.totalTok * 100);
+            const pTokU = (a.bt.uncachedTokens / a.totalTok * 100);
+            const pTokO = ((a.bt.visibleOutputTokens + a.bt.thoughtsTokens) / a.totalTok * 100);
+            const pRmbC = (a.cacheRmb / a.totalRmb * 100);
+            const pRmbU = (a.uncachedRmb / a.totalRmb * 100);
+            const pRmbO = ((a.outRmb + a.thinkRmb) / a.totalRmb * 100);
+
+            const maxRowTok = Math.max(1, a.cachedHistTok, a.cachedSysTok, a.estPostTok, a.uncachedNewTok, a.outBodyTok, a.outCotTok);
+            const barRow = (color, name, tok, rmb) => `
+                <div class="stcr-adv-row">
+                    <div class="stcr-adv-rname"><span class="stcr-adv-dot" style="background:${color}"></span>${escapeHtml(name)}</div>
+                    <div class="stcr-adv-mtrack"><div class="stcr-adv-mfill" style="width:${Math.max(1, (tok / maxRowTok) * 100).toFixed(1)}%;background:${color}"></div></div>
+                    <div class="stcr-adv-rnum">${tok.toLocaleString()} <span class="stcr-adv-rcost">¥${rmb.toFixed(3)}</span></div>
+                </div>`;
+
+            // Build per-turn stacked bars
+            const turnCalc = turns.map(t => estimateTurnAnatomy(t, settings));
+            const maxBarVal = chartMode === 'tok'
+                ? Math.max(10000, ...turnCalc.map(x => x.totalTok)) * 1.08
+                : Math.max(0.5, ...turnCalc.map(x => x.totalRmb)) * 1.12;
+            const yLabels = chartMode === 'tok'
+                ? [Math.round(maxBarVal / 1000) + 'K', Math.round(maxBarVal * 0.66 / 1000) + 'K', Math.round(maxBarVal * 0.33 / 1000) + 'K', '0']
+                : ['¥' + maxBarVal.toFixed(1), '¥' + (maxBarVal * 0.66).toFixed(1), '¥' + (maxBarVal * 0.33).toFixed(1), '¥0'];
+
+            const colsHtml = turns.map((t, idx) => {
+                const x = turnCalc[idx];
+                const vC = chartMode === 'tok' ? x.bt.cachedTokens : x.cacheRmb;
+                const vU = chartMode === 'tok' ? x.bt.uncachedTokens : x.uncachedRmb;
+                const vO = chartMode === 'tok' ? (x.bt.visibleOutputTokens + x.bt.thoughtsTokens) : (x.outRmb + x.thinkRmb);
+                const sum = vC + vU + vO;
+                const hTotal = Math.max(4, Math.round((sum / maxBarVal) * 144));
+                const hC = sum > 0 ? Math.round((vC / sum) * hTotal) : 0;
+                const hU = sum > 0 ? Math.round((vU / sum) * hTotal) : 0;
+                const hO = Math.max(2, hTotal - hC - hU);
+                const topTxt = chartMode === 'tok' ? Math.round(x.totalTok / 1000) + 'k' : ('¥' + x.totalRmb.toFixed(1));
+                return `
+                    <div class="stcr-adv-col ${idx === selectedIdx ? 'stcr-sel' : ''}" data-stcr-col="${idx}">
+                        <div class="stcr-adv-toplbl">${topTxt}</div>
+                        <div class="stcr-adv-stack" style="height:${hTotal}px">
+                            ${hC > 0 ? `<div style="height:${hC}px;background:#10b981;"></div>` : ''}
+                            ${hU > 0 ? `<div style="height:${hU}px;background:#f59e0b;"></div>` : ''}
+                            ${hO > 0 ? `<div style="height:${hO}px;background:#8b5cf6;"></div>` : ''}
+                        </div>
+                        <div class="stcr-adv-xlbl">${escapeHtml(t.label.replace('#', ''))}</div>
+                    </div>`;
+            }).join('');
+
+            const diagTag = rec.diag?.shortTag || (rec.hitPct >= 75 ? '健康命中' : (rec.hitPct > 0 ? '部分命中' : '未命中'));
+            body.innerHTML = `
+                <div class="stcr-adv-card">
+                    <div class="stcr-adv-chead">
+                        <div class="stcr-adv-ctitle">选中楼层（${escapeHtml(selTurn.label)}）Token 占比 vs 费用占比反差</div>
+                        <div class="stcr-adv-csub">总计 ${a.totalTok.toLocaleString()} tok · 实付 ¥${a.totalRmb.toFixed(2)}${a.savedRmb >= 0.01 ? `（省 ¥${a.savedRmb.toFixed(2)}）` : ''}</div>
+                    </div>
+                    <div class="stcr-adv-kpis">
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">命中缓存输入</div><div class="stcr-adv-kv" style="color:#34d399;">${a.bt.cachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokC.toFixed(1)}% · 花 ¥${a.cacheRmb.toFixed(2)}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">未命中全价输入</div><div class="stcr-adv-kv" style="color:#fbbf24;">${a.bt.uncachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokU.toFixed(1)}% · 花 ¥${a.uncachedRmb.toFixed(2)}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">正文+思维链输出</div><div class="stcr-adv-kv" style="color:#a78bfa;">${a.bt.visibleOutputTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokO.toFixed(1)}% · 花 ¥${a.outRmb.toFixed(2)}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">原生隐藏思考</div><div class="stcr-adv-kv" style="color:#f87171;">${a.bt.thoughtsTokens.toLocaleString()}</div><div class="stcr-adv-ks">花 ¥${a.thinkRmb.toFixed(2)}</div></div>
+                    </div>
+                    <div class="stcr-adv-dual-lbl"><span><b>按 Token 数量</b></span><span class="stcr-adv-csub">命中率 ${rec.hitPct}%</span></div>
+                    <div class="stcr-adv-track">
+                        ${pTokC > 0 ? `<div class="stcr-adv-seg" style="width:${pTokC.toFixed(1)}%;background:#10b981;">${pTokC >= 12 ? `缓存 ${pTokC.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pTokU > 0 ? `<div class="stcr-adv-seg" style="width:${pTokU.toFixed(1)}%;background:#f59e0b;">${pTokU >= 10 ? `${pTokU.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pTokO > 0 ? `<div class="stcr-adv-seg" style="width:${pTokO.toFixed(1)}%;background:#8b5cf6;">${pTokO >= 10 ? `${pTokO.toFixed(1)}%` : ''}</div>` : ''}
+                    </div>
+                    <div class="stcr-adv-dual-lbl"><span><b>按真实花费</b>（¥${a.totalRmb.toFixed(2)}）</span><span class="stcr-adv-csub">输出单价通常为缓存的 100 倍</span></div>
+                    <div class="stcr-adv-track">
+                        ${pRmbC > 0 ? `<div class="stcr-adv-seg" style="width:${pRmbC.toFixed(1)}%;background:#10b981;">${pRmbC >= 10 ? `${pRmbC.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pRmbU > 0 ? `<div class="stcr-adv-seg" style="width:${pRmbU.toFixed(1)}%;background:#f59e0b;">${pRmbU >= 14 ? `未命中 ${pRmbU.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pRmbO > 0 ? `<div class="stcr-adv-seg" style="width:${pRmbO.toFixed(1)}%;background:#8b5cf6;">${pRmbO >= 16 ? `输出 ${pRmbO.toFixed(1)}% (¥${(a.outRmb + a.thinkRmb).toFixed(2)})` : ''}</div>` : ''}
+                    </div>
+                </div>
+
+                <div class="stcr-adv-card">
+                    <div class="stcr-adv-chead">
+                        <div class="stcr-adv-ctitle">单楼 Token 构成精细拆解（${escapeHtml(selTurn.label)}）</div>
+                        <div class="stcr-adv-csub">基于实测用量与当前预设/对话结构估算</div>
+                    </div>
+                    ${a.bt.cachedTokens > 0 ? `
+                    <div class="stcr-adv-sec"><span>🟢 命中前缀缓存区（$${a.pricing.cacheRate.toFixed(3)}/1M）</span><span>${a.bt.cachedTokens.toLocaleString()} tok · ¥${a.cacheRmb.toFixed(2)}</span></div>
+                    <div class="stcr-adv-rows">
+                        ${a.cachedSysTok > 0 ? barRow('#0ea5e9', '前置系统+世界书', a.cachedSysTok, a.rmbOf(a.cachedSysTok, a.pricing.cacheRate)) : ''}
+                        ${a.cachedHistTok > 0 ? barRow('#10b981', '已缓存历史+总结', a.cachedHistTok, a.rmbOf(a.cachedHistTok, a.pricing.cacheRate)) : ''}
+                    </div>` : ''}
+                    ${a.bt.uncachedTokens > 0 ? `
+                    <div class="stcr-adv-sec"><span>🟡 未命中全价输入区（$${a.pricing.inRate.toFixed(2)}/1M）</span><span>${a.bt.uncachedTokens.toLocaleString()} tok · ¥${a.uncachedRmb.toFixed(2)}</span></div>
+                    <div class="stcr-adv-rows">
+                        ${a.estPostTok > 0 ? barRow('#f59e0b', '后置未缓存规则', a.estPostTok, a.rmbOf(a.estPostTok, a.pricing.inRate)) : ''}
+                        ${a.uncachedNewTok > 0 ? barRow('#fb923c', '新增对话/重算段', a.uncachedNewTok, a.rmbOf(a.uncachedNewTok, a.pricing.inRate)) : ''}
+                    </div>` : ''}
+                    <div class="stcr-adv-sec"><span>🟣 本楼输出区（$${a.pricing.outRate.toFixed(2)}/1M）</span><span>${(a.bt.visibleOutputTokens + a.bt.thoughtsTokens).toLocaleString()} tok · ¥${(a.outRmb + a.thinkRmb).toFixed(2)}</span></div>
+                    <div class="stcr-adv-rows">
+                        ${barRow('#8b5cf6', '小说正文输出', a.outBodyTok, a.rmbOf(a.outBodyTok, a.pricing.outRate))}
+                        ${a.outCotTok > 0 ? barRow('#ec4899', '外显思维链', a.outCotTok, a.rmbOf(a.outCotTok, a.pricing.outRate)) : ''}
+                        ${a.outMenuTok > 0 ? barRow('#a855f7', '尾部菜单/其他', a.outMenuTok, a.rmbOf(a.outMenuTok, a.pricing.outRate)) : ''}
+                        ${a.bt.thoughtsTokens > 0 ? barRow('#ef4444', '原生隐藏思考', a.bt.thoughtsTokens, a.thinkRmb) : ''}
+                    </div>
+                </div>
+
+                <div class="stcr-adv-card">
+                    <div class="stcr-adv-chead">
+                        <div>
+                            <div class="stcr-adv-ctitle">最近 ${turns.length} 条请求逐楼走势</div>
+                            <div class="stcr-adv-csub">点击任意柱子切换上方拆解</div>
+                        </div>
+                        <div class="stcr-adv-tabs">
+                            <button type="button" class="stcr-adv-tbtn ${chartMode === 'tok' ? 'stcr-active' : ''}" data-stcr-cmode="tok">Token 分布</button>
+                            <button type="button" class="stcr-adv-tbtn ${chartMode === 'rmb' ? 'stcr-active' : ''}" data-stcr-cmode="rmb">实付费用 (¥)</button>
+                        </div>
+                    </div>
+                    <div class="stcr-adv-chart">
+                        <div class="stcr-adv-yaxis">${yLabels.map(l => `<span>${l}</span>`).join('')}</div>
+                        ${colsHtml}
+                    </div>
+                    <div class="stcr-adv-detail">
+                        <div>
+                            <b>${escapeHtml(selTurn.label)}</b> · <span>${escapeHtml(diagTag)}</span>
+                            <div class="stcr-adv-csub" style="margin-top:2px;">${escapeHtml(rec.diag?.reason || '')}</div>
+                        </div>
+                        <div style="text-align:right;font-family:ui-monospace,Menlo,Consolas,monospace;">
+                            <div style="font-size:14px;font-weight:800;color:#fef08a;">¥${a.totalRmb.toFixed(2)}</div>
+                            <div class="stcr-adv-csub">${a.savedRmb >= 0.01 ? `省 ¥${a.savedRmb.toFixed(2)}` : '未吃缓存'}</div>
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            body.querySelectorAll('[data-stcr-col]').forEach(el => {
+                el.addEventListener('click', () => {
+                    selectedIdx = Number(el.getAttribute('data-stcr-col')) || 0;
+                    renderAll();
+                });
+            });
+            body.querySelectorAll('[data-stcr-cmode]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    chartMode = btn.getAttribute('data-stcr-cmode') || 'tok';
+                    renderAll();
+                });
+            });
+        }
+
+        renderAll();
+        overlay.classList.add('stcr-open');
+    }
+
+    function mountUI() {
+        if (!document.getElementById('stcr-floating-chip')) {
+            const chip = document.createElement('div');
+            chip.id = 'stcr-floating-chip';
+            chip.title = '账单雷达 ST-CacheRadar（点击打开扩展面板）';
+            chip.addEventListener('click', (e) => {
+                const s = getSettings();
+                if (e.target && e.target.closest?.('[data-stcr-close="1"]')) {
+                    e.stopPropagation();
+                    s.showFloatingChip = false;
+                    saveSettings();
+                    const chk = document.getElementById('stcr-opt-chip');
+                    if (chk) chk.checked = false;
+                    updateFloatingChip();
+                    return;
+                }
+                const header = document.querySelector('#stcr-drawer .inline-drawer-toggle');
+                if (header) {
+                    const extBtn = document.getElementById('extensions-settings-button');
+                    if (extBtn && !document.getElementById('extensions_settings')?.offsetParent) {
+                        extBtn.click();
+                    }
+                    setTimeout(() => {
+                        const content = document.querySelector('#stcr-drawer .inline-drawer-content');
+                        if (content && getComputedStyle(content).display === 'none') {
+                            header.click();
+                        }
+                        header.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }, 140);
+                }
+            });
+            document.body.appendChild(chip);
+        }
+
+        const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
+        if (!container || document.getElementById('stcr-drawer')) return;
+
+        const settings = getSettings();
+        const html = `
+        <div id="stcr-drawer" class="inline-drawer">
+            <div class="inline-drawer-toggle inline-drawer-header">
+                <b>⚡ 账单雷达 ST-CacheRadar</b>
+                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content stcr-panel">
+                <div class="stcr-stream-warn" id="stcr-stream-warn" style="display:none;"></div>
+                <div class="stcr-kpi-grid">
+                    <div class="stcr-kpi"><div class="stcr-kpi-label">今日估算花费</div><div class="stcr-kpi-val stcr-gold" id="stcr-kpi-today-cost">¥0.00</div></div>
+                    <div class="stcr-kpi"><div class="stcr-kpi-label">今日缓存已省</div><div class="stcr-kpi-val stcr-green" id="stcr-kpi-today-save">¥0.00</div></div>
+                    <div class="stcr-kpi"><div class="stcr-kpi-label">累计缓存省钱</div><div class="stcr-kpi-val stcr-green" id="stcr-kpi-total-save">¥0.00</div></div>
+                    <div class="stcr-kpi"><div class="stcr-kpi-label">有效命中轮次</div><div class="stcr-kpi-val" id="stcr-kpi-hit-rate">0%</div></div>
+                </div>
+                <div class="stcr-health-strip" id="stcr-health-strip"></div>
+                <div class="stcr-lock-card ${settings.autoOkLock ? '' : 'stcr-lock-off'}" id="stcr-lock-card">
+                    <div>
+                        <div><b>🔒 自动加 Gemini 4「OK」省思考锁</b><span id="stcr-oklock-state" class="stcr-auto-badge stcr-badge-off">○ 已关闭</span></div>
+                        <div style="opacity:0.75;font-size:11px;">按模型自动启停 · 切其他模型自动待机不注入 · 不改原预设</div>
+                    </div>
+                    <input type="checkbox" id="stcr-opt-oklock" ${settings.autoOkLock ? 'checked' : ''} />
+                </div>
+                <div class="stcr-compare-card" id="stcr-compare-card" style="display:none;"></div>
+                <div class="stcr-last-diag" id="stcr-last-diag"></div>
+                <div class="stcr-warmth-bar" id="stcr-warmth-status">⏱ 缓存保活监测：尚未发消息</div>
+                <div class="stcr-actions">
+                    <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-adv">📊 高级拆分视图</button>
+                    <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-audit">🩺 一键体检当前预设</button>
+                    <button type="button" class="stcr-btn" id="stcr-btn-copy">📋 复制省钱对比战报</button>
+                    <button type="button" class="stcr-btn" id="stcr-btn-reset">🗑 清零统计</button>
+                </div>
+                <div class="stcr-audit-box" id="stcr-audit-box"></div>
+
+                <div class="stcr-setting-row">
+                    <label for="stcr-opt-enabled">启用账单雷达监控</label>
+                    <input type="checkbox" id="stcr-opt-enabled" ${settings.enabled ? 'checked' : ''} />
+                </div>
+                <div class="stcr-setting-row">
+                    <label for="stcr-opt-gemini-only" title="开启后仅在使用 Gemini 模型时监控和显示浮标，切到 Claude/DeepSeek/OpenAI 自动静默">仅对 Gemini 模型启用（切其他模型自动静默）</label>
+                    <input type="checkbox" id="stcr-opt-gemini-only" ${settings.geminiOnlyMode ? 'checked' : ''} />
+                </div>
+                <div class="stcr-setting-row">
+                    <label for="stcr-opt-pill">每条 AI 回复下方显示账单胶囊</label>
+                    <input type="checkbox" id="stcr-opt-pill" ${settings.showMessagePill ? 'checked' : ''} />
+                </div>
+                <div class="stcr-setting-row">
+                    <label for="stcr-opt-chip">显示角落「缓存保活倒计时」浮标</label>
+                    <input type="checkbox" id="stcr-opt-chip" ${settings.showFloatingChip ? 'checked' : ''} />
+                </div>
+                <div class="stcr-setting-row">
+                    <label for="stcr-opt-toast">隐藏思考偷跑 / 超200K 弹窗警报</label>
+                    <input type="checkbox" id="stcr-opt-toast" ${settings.showAlertToast ? 'checked' : ''} />
+                </div>
+                <div class="stcr-setting-row">
+                    <label for="stcr-opt-usd">人民币旁边同时显示美元（$）</label>
+                    <input type="checkbox" id="stcr-opt-usd" ${settings.showUsd ? 'checked' : ''} />
+                </div>
+                <div class="stcr-setting-row">
+                    <label for="stcr-opt-snippet" title="开启后复制的 AI 排障诊断包会附带 ~60 字差异原文，默认关闭防泄露隐私">排障诊断包附带差异原文片段（默认关）</label>
+                    <input type="checkbox" id="stcr-opt-snippet" ${settings.includeDebugSnippet ? 'checked' : ''} />
+                </div>
+                <div class="stcr-setting-row">
+                    <label for="stcr-opt-rate">汇率（USD → RMB）</label>
+                    <input type="number" step="0.05" min="1" max="20" id="stcr-opt-rate" value="${settings.usdToRmb}" />
+                </div>
+                <div class="stcr-setting-row">
+                    <label for="stcr-opt-mult" title="按当前 API 渠道独立记忆：官 API 保持 1.0，中转站渠道可单独设为 0.5 或 0.2">当前渠道价格倍率（官 API 为 1.0）</label>
+                    <input type="number" step="0.05" min="0.05" max="10" id="stcr-opt-mult" value="${getEffectiveMultiplier(getActiveSourceName(), settings)}" />
+                </div>
+                <div id="stcr-model-rate-info" style="font-size:11px;opacity:0.72;margin-top:4px;line-height:1.45;"></div>
+                <div class="stcr-footer-brand">ST-CacheRadar v${VERSION} · Gemini 专精版 · ${AUTHOR}</div>
+            </div>
+        </div>`;
+
+        jQuery(container).append(html);
+
+        document.getElementById('stcr-opt-oklock')?.addEventListener('change', (e) => {
+            getSettings().autoOkLock = e.target.checked;
+            saveSettings();
+            updateDashboardUI();
+            if (typeof toastr !== 'undefined') {
+                toastr.info(
+                    e.target.checked
+                        ? '已开启自动「OK」思考锁（仅 Gemini 4 主对话生效，不改原预设）'
+                        : '已关闭自动「OK」思考锁',
+                    '账单雷达',
+                );
+            }
+        });
+        document.getElementById('stcr-opt-enabled')?.addEventListener('change', (e) => {
+            getSettings().enabled = e.target.checked;
+            saveSettings();
+            updateFloatingChip();
+            if (e.target.checked) renderAllSavedPillsInChat();
+            else clearAllRenderedPills();
+        });
+        document.getElementById('stcr-opt-gemini-only')?.addEventListener('change', (e) => {
+            getSettings().geminiOnlyMode = e.target.checked;
+            saveSettings();
+            updateDashboardUI();
+            updateFloatingChip();
+            if (typeof toastr !== 'undefined') {
+                toastr.info(
+                    e.target.checked
+                        ? '已开启「仅对 Gemini 模型启用」：切去其他模型时雷达自动静默'
+                        : '已切换为「多模型通用模式」：Gemini / Claude / OpenAI / DeepSeek 全监控',
+                    '账单雷达',
+                );
+            }
+        });
+        document.getElementById('stcr-opt-pill')?.addEventListener('change', (e) => {
+            getSettings().showMessagePill = e.target.checked;
+            saveSettings();
+            if (e.target.checked) renderAllSavedPillsInChat();
+            else clearAllRenderedPills();
+        });
+        document.getElementById('stcr-opt-chip')?.addEventListener('change', (e) => {
+            const s = getSettings();
+            s.showFloatingChip = e.target.checked;
+            if (e.target.checked) s.chipCollapsed = false;
+            saveSettings();
+            updateFloatingChip();
+        });
+        document.getElementById('stcr-opt-toast')?.addEventListener('change', (e) => {
+            getSettings().showAlertToast = e.target.checked;
+            saveSettings();
+        });
+        document.getElementById('stcr-opt-usd')?.addEventListener('change', (e) => {
+            getSettings().showUsd = e.target.checked;
+            saveSettings();
+            updateDashboardUI();
+            updateFloatingChip();
+            renderAllSavedPillsInChat();
+        });
+        document.getElementById('stcr-opt-snippet')?.addEventListener('change', (e) => {
+            getSettings().includeDebugSnippet = e.target.checked;
+            saveSettings();
+        });
+        document.getElementById('stcr-opt-rate')?.addEventListener('change', (e) => {
+            const v = parseFloat(e.target.value);
+            if (!Number.isNaN(v) && v > 0) {
+                getSettings().usdToRmb = v;
+                saveSettings();
+                updateDashboardUI();
+                updateFloatingChip();
+                renderAllSavedPillsInChat();
+            }
+        });
+        document.getElementById('stcr-opt-mult')?.addEventListener('change', (e) => {
+            const v = parseFloat(e.target.value);
+            if (!Number.isNaN(v) && v > 0) {
+                const s = getSettings();
+                const src = getActiveSourceName();
+                s.multiplierBySource = (s.multiplierBySource && typeof s.multiplierBySource === 'object') ? s.multiplierBySource : {};
+                s.multiplierBySource[src] = v;
+                s.priceMultiplier = v;
+                saveSettings();
+                updateDashboardUI();
+                renderAllSavedPillsInChat();
+            }
+        });
+        document.getElementById('stcr-btn-adv')?.addEventListener('click', () => {
+            openAdvancedView();
+        });
+        document.getElementById('stcr-health-strip')?.addEventListener('click', () => {
+            openAdvancedView();
+        });
+        document.getElementById('stcr-btn-audit')?.addEventListener('click', () => {
+            const box = document.getElementById('stcr-audit-box');
+            if (!box) return;
+            const res = auditCurrentPreset();
+            box.innerHTML = res.html;
+            box.classList.add('stcr-open');
+        });
+        document.getElementById('stcr-btn-copy')?.addEventListener('click', async () => {
+            const s = getSettings();
+            const last = runtime.lastRecord || s.history?.[0];
+            const base = s.stats.baselineTurn;
+            const opt = s.stats.optimizedTurn;
+            const baseUsd = getTurnUsd(base, s);
+            const optUsd = getTurnUsd(opt, s);
+            const compareLine = (base && opt && baseUsd > optUsd + 0.008)
+                ? `优化前后实测：${fmtRmbUsd(baseUsd, s, 2)} (思考 ${base.thoughtsTokens}) → ${fmtRmbUsd(optUsd, s, 2)} (缓存 ${opt.hitPct}% · 思考 ${opt.thoughtsTokens})，单楼直降 ${Math.round(((baseUsd - optUsd) / baseUsd) * 100)}%`
+                : '';
+            const summary = [
+                `⚡ 酒馆账单雷达 ST-CacheRadar（Gemini 专精版）`,
+                compareLine,
+                `今日估算花费：${fmtRmbUsd(s.stats.todayUsd, s, 2)} ｜ 今日缓存省下：${fmtRmbUsd(s.stats.todaySavedUsd, s, 2)}`,
+                `累计缓存已省：${fmtRmbUsd(s.stats.totalSavedUsd, s, 2)}（有效命中 ${s.stats.totalHitTurns}/${s.stats.totalTurns} 楼）`,
+                last ? `最近一楼：${last.model} ｜ 缓存 ${last.hitPct}% (省 ${fmtRmbUsd(last.savedUsd || 0, s, 2)}) ｜ 隐藏思考 ${last.thoughtsTokens} tok${last.totalMs ? ` ｜ 首字 ${fmtSec(last.ttftMs)} / 共 ${fmtSec(last.totalMs)}` : ''} ｜ 本楼 ${fmtRmbUsd(getTurnUsd(last, s), s, 3)}` : '',
+            ].filter(Boolean).join('\n');
+            try {
+                await navigator.clipboard.writeText(summary);
+                if (typeof toastr !== 'undefined') toastr.success('已复制战报到剪贴板！', '账单雷达');
+            } catch {
+                if (typeof toastr !== 'undefined') toastr.info(summary, '账单雷达');
+            }
+        });
+        document.getElementById('stcr-btn-reset')?.addEventListener('click', () => {
+            const s = getSettings();
+            s.stats = JSON.parse(JSON.stringify(DEFAULT_SETTINGS.stats));
+            s.stats.todayDate = getTodayStr();
+            s.history = [];
+            runtime.noUsageStreak = 0;
+            saveSettings();
+            updateDashboardUI();
+            if (typeof toastr !== 'undefined') toastr.info('已清零账单雷达统计数据', '账单雷达');
+        });
+
+        updateDashboardUI();
+    }
+
+    function takeMatchingSnapshot(init) {
+        const now = Date.now();
+        // Prune stale snapshots (> 20s)
+        runtime.pendingSnapshots = runtime.pendingSnapshots.filter(s => (now - s.ts) < 20000);
+
+        let parsedBody = null;
+        if (init && typeof init.body === 'string') {
+            try { parsedBody = JSON.parse(init.body); } catch {}
+        }
+
+        // If body is uncompressed JSON, match strictly by model + message count + lastMsgHash
+        if (parsedBody && Array.isArray(parsedBody.messages)) {
+            const bModel = String(parsedBody.model || '');
+            const bCount = parsedBody.messages.length;
+            const bLastHash = computeLastMsgHash(parsedBody.messages);
+            const idx = runtime.pendingSnapshots.findIndex(s =>
+                (!bModel || !s.model || s.model === bModel) &&
+                s.totalMsgCount === bCount &&
+                (!bLastHash || s.lastMsgHash === bLastHash)
+            );
+            if (idx >= 0) {
+                return runtime.pendingSnapshots.splice(idx, 1)[0];
+            }
+            // No matching CHAT_COMPLETION_SETTINGS_READY snapshot -> direct side-call (e.g., LittleWhiteBox summary)!
+            return {
+                ts: now,
+                chatKey: getCurrentChatKey(),
+                model: bModel,
+                source: String(parsedBody.chat_completion_source || ''),
+                reqType: 'side_fetch',
+                isMainType: false,
+                presetName: '',
+                enabledMap: {},
+                sysText: '',
+                sysLen: 0,
+                sysHash: '',
+                c0Hash: '',
+                chatMsgs: [],
+                chatMsgCount: 0,
+                okLockMode: 'off',
+            };
+        }
+
+        // Compressed body (Blob/Uint8Array from requestCompression): pop oldest main snapshot within 15s
+        if (runtime.pendingSnapshots.length > 0) {
+            return runtime.pendingSnapshots.shift();
+        }
+        return null;
+    }
+
+    function installFetchInterceptor() {
+        if (window.__stCacheRadarPatched) return;
+        window.__stCacheRadarPatched = true;
+
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async function stCacheRadarFetch(input, init) {
+            const urlStr = typeof input === 'string' ? input : (input instanceof Request ? input.url : '');
+            const isGenerate = urlStr.includes('/api/backends/chat-completions/generate');
+
+            let reqSnap = null;
+            if (isGenerate && getSettings().enabled) {
+                reqSnap = takeMatchingSnapshot(init);
+            }
+
+            const startedAt = performance.now();
+            const response = await origFetch(input, init);
+
+            if (isGenerate && response && response.ok && getSettings().enabled) {
+                try {
+                    const cloned = response.clone();
+                    consumeClonedResponse(cloned, reqSnap, startedAt, init?.signal);
+                } catch {}
+            }
+
+            return response;
+        };
+    }
+
+    function bindEvents() {
+        const ctx = getCtx();
+        if (!ctx || !ctx.eventSource || !ctx.eventTypes) return;
+        const { eventSource, eventTypes } = ctx;
+
+        if (eventTypes.CHAT_COMPLETION_SETTINGS_READY) {
+            eventSource.on(eventTypes.CHAT_COMPLETION_SETTINGS_READY, (data) => {
+                try {
+                    const settings = getSettings();
+                    if (!settings.enabled) return;
+                    const snap = buildRequestSnapshot(data);
+                    if (!shouldMonitorModel(snap.model, snap.source, settings)) return;
+                    snap.okLockMode = injectAutoOkLock(data, settings, snap.isMainType);
+                    // Refresh lastMsgHash after optional OK lock injection so fetch fingerprint matches!
+                    snap.lastMsgHash = computeLastMsgHash(data?.messages);
+                    runtime.pendingSnapshots.push(snap);
+                    if (runtime.pendingSnapshots.length > 8) runtime.pendingSnapshots.shift();
+                } catch {}
+            });
+        }
+
+        if (eventTypes.CHARACTER_MESSAGE_RENDERED) {
+            eventSource.on(eventTypes.CHARACTER_MESSAGE_RENDERED, (mesId) => {
+                try {
+                    if (runtime.pendingAttachRecord) {
+                        tryAttachPendingRecord(typeof mesId === 'number' ? mesId : null, false);
+                    } else {
+                        const rec = getCtx()?.chat?.[mesId]?.extra?.cacheRadar;
+                        if (rec) renderPillForMessage(mesId, rec);
+                    }
+                } catch {}
+            });
+        }
+
+        if (eventTypes.MESSAGE_SWIPED) {
+            eventSource.on(eventTypes.MESSAGE_SWIPED, (mesId) => {
+                try {
+                    setTimeout(() => {
+                        const rec = getCtx()?.chat?.[mesId]?.extra?.cacheRadar;
+                        if (rec) renderPillForMessage(mesId, rec);
+                    }, 120);
+                } catch {}
+            });
+        }
+
+        if (eventTypes.GENERATION_ENDED) {
+            eventSource.on(eventTypes.GENERATION_ENDED, () => {
+                setTimeout(() => tryAttachPendingRecord(null, true), 500);
+                setTimeout(() => renderAllSavedPillsInChat(), 1600);
+            });
+        }
+
+        if (eventTypes.CHAT_CHANGED) {
+            eventSource.on(eventTypes.CHAT_CHANGED, () => {
+                runtime.pendingAttachRecord = null;
+                setTimeout(() => {
+                    renderAllSavedPillsInChat();
+                    updateDashboardUI();
+                    updateFloatingChip();
+                }, 300);
+            });
+        }
+
+        // Instant model/channel switch awareness (auto standby/wake & per-channel multiplier sync)
+        const onModelOrSourceChange = () => {
+            setTimeout(() => {
+                updateDashboardUI();
+                updateFloatingChip();
+            }, 80);
+        };
+        if (eventTypes.OAI_PRESET_CHANGED_AFTER) {
+            eventSource.on(eventTypes.OAI_PRESET_CHANGED_AFTER, onModelOrSourceChange);
+        }
+        [
+            'chat_completion_source',
+            'model_google_select',
+            'model_vertexai_select',
+            'model_claude_select',
+            'model_openai_select',
+            'model_deepseek_select',
+            'model_openrouter_select',
+            'model_custom_select',
+        ].forEach(id => {
+            document.getElementById(id)?.addEventListener('change', onModelOrSourceChange);
+        });
+    }
+
+    jQuery(() => {
+        try {
+            installFetchInterceptor();
+            mountUI();
+            bindEvents();
+            setTimeout(() => renderAllSavedPillsInChat(), 800);
+            if (!runtime.timerId) {
+                runtime.timerId = setInterval(() => {
+                    updateFloatingChip();
+                    updateDashboardUI();
+                }, 15000);
+            }
+            console.info(`[ST-CacheRadar] v${VERSION} loaded (by ${AUTHOR})`);
+        } catch (err) {
+            console.error('[ST-CacheRadar] init error:', err);
+        }
+    });
+})();

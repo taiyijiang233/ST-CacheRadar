@@ -1,0 +1,12 @@
+{
+    "display_name": "账单雷达 ST-CacheRadar",
+    "loading_order": 15,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "太一",
+    "version": "1.6.0",
+    "homePage": "https://github.com/taiyijiang233/ST-CacheRadar",
+    "auto_update": true
+}
