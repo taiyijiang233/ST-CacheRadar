@@ -1,5 +1,5 @@
 /**
- * 账单雷达 ST-CacheRadar v1.7.1
+ * 账单雷达 ST-CacheRadar v1.7.2
  * Author: 太一
  *
  * Pure frontend SillyTavern extension (Gemini 4 specialized, multi-provider compatible):
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXT_KEY = 'ST_CacheRadar';
-    const VERSION = '1.7.1';
+    const VERSION = '1.7.2';
     const AUTHOR = '太一';
     const OK_LOCK_REGEX = /single (?:brief check|token)\s*\("OK"\)|immediately.*?"OK"|end native\/internal thinking immediately/i;
     const OK_LOCK_TEXT = '\n\n[Internal Thinking Limit]\n- End native/internal thinking IMMEDIATELY after a single brief check ("OK").\n- If the active preset specifies a visible thinking/scratchpad tag, put all planning there; otherwise begin the reply directly without lengthy hidden reasoning.';
@@ -41,6 +41,7 @@
     const DEFAULT_SETTINGS = {
         enabled: true,
         theme: 'emerald',
+        hideMoneyMode: false,
         geminiOnlyMode: false,
         autoOkLock: true,
         showMessagePill: true,
@@ -88,7 +89,7 @@
         lastTurnModel: '',
         lastTurnTtlSec: 540,
         pendingAttachRecord: null,
-        inFlightMainGen: false,
+        awaitingMainFetch: false,
         mainGenReqType: 'normal',
         noUsageStreak: 0,
         timerId: null,
@@ -215,6 +216,7 @@
 
     function execCommandCopy(text) {
         let ta = null;
+        const prevFocus = document.activeElement;
         try {
             ta = document.createElement('textarea');
             ta.value = String(text ?? '');
@@ -224,6 +226,7 @@
             ta.style.left = '-9999px';
             ta.style.width = '2em';
             ta.style.height = '2em';
+            ta.style.fontSize = '16px';
             ta.style.padding = '0';
             ta.style.border = 'none';
             ta.style.outline = 'none';
@@ -231,6 +234,8 @@
             ta.style.background = 'transparent';
             ta.style.opacity = '0';
             ta.style.pointerEvents = 'none';
+            ta.style.userSelect = 'text';
+            ta.style.webkitUserSelect = 'text';
             ta.style.zIndex = '-1';
             document.body.appendChild(ta);
             ta.focus({ preventScroll: true });
@@ -238,9 +243,11 @@
             ta.setSelectionRange(0, ta.value.length);
             const ok = document.execCommand('copy');
             document.body.removeChild(ta);
+            prevFocus?.focus?.({ preventScroll: true });
             return Boolean(ok);
         } catch {
             if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+            try { prevFocus?.focus?.({ preventScroll: true }); } catch {}
             return false;
         }
     }
@@ -659,11 +666,17 @@
         const isReasoningModel = isExplicitReasoningModel(currSnap.model);
         const canOfferOkLock = isGemini4ThinkingModel(currSnap.model) && thoughtsTokens > Number(settings.thoughtsWarnThreshold || 150) && !settings.autoOkLock;
         if (!isReasoningModel && thoughtsTokens > Number(settings.thoughtsWarnThreshold || 150)) {
-            const extraRmb = ((thoughtsTokens / 1e6) * pricing.outRate * settings.usdToRmb).toFixed(2);
-            alerts.push(`🔴 隐藏思考偷跑 ${thoughtsTokens} tok（本楼多花约 ¥${extraRmb}，且拖慢首字速度）`);
+            if (settings.hideMoneyMode) {
+                alerts.push(`🔴 隐藏思考偷跑 ${thoughtsTokens} tok（拖慢首字速度，建议开启 OK 思考锁）`);
+            } else {
+                const extraRmb = ((thoughtsTokens / 1e6) * pricing.outRate * settings.usdToRmb).toFixed(2);
+                alerts.push(`🔴 隐藏思考偷跑 ${thoughtsTokens} tok（本楼多花约 ¥${extraRmb}，且拖慢首字速度）`);
+            }
         }
         if (pricing.over200k) {
-            alerts.push(`🔴 总输入超过 200K，已触发 2 倍长上下文计费！请立刻隐藏旧楼层或精简大总结`);
+            alerts.push(settings.hideMoneyMode
+                ? `🔴 总输入超过 200K 上下文阈值！建议隐藏旧楼层或精简大总结`
+                : `🔴 总输入超过 200K，已触发 2 倍长上下文计费！请立刻隐藏旧楼层或精简大总结`);
         }
 
         // Case 1: Strong cache hit (>= 70%)
@@ -883,12 +896,12 @@
             const u = obj.usageMetadata;
             acc.provider = 'gemini';
             acc.reasoningIncludedInOutput = false;
-            if (typeof u.promptTokenCount === 'number') acc.promptTokens = u.promptTokenCount;
-            if (typeof u.cachedContentTokenCount === 'number') acc.cachedTokens = u.cachedContentTokenCount;
+            if (typeof u.promptTokenCount === 'number' && (u.promptTokenCount > 0 || acc.promptTokens === 0)) acc.promptTokens = u.promptTokenCount;
+            if (typeof u.cachedContentTokenCount === 'number' && (u.cachedContentTokenCount > 0 || acc.cachedTokens === 0)) acc.cachedTokens = u.cachedContentTokenCount;
             const cacheWrite = u.cacheWriteTokenCount ?? u.cachedContentWriteTokenCount ?? u.cacheCreationInputTokens ?? null;
-            if (typeof cacheWrite === 'number') acc.cacheCreateTokens = cacheWrite;
-            if (typeof u.thoughtsTokenCount === 'number') acc.thoughtsTokens = u.thoughtsTokenCount;
-            if (typeof u.candidatesTokenCount === 'number') acc.outputTokens = u.candidatesTokenCount;
+            if (typeof cacheWrite === 'number' && (cacheWrite > 0 || acc.cacheCreateTokens === 0)) acc.cacheCreateTokens = cacheWrite;
+            if (typeof u.thoughtsTokenCount === 'number' && (u.thoughtsTokenCount > 0 || acc.thoughtsTokens === 0)) acc.thoughtsTokens = u.thoughtsTokenCount;
+            if (typeof u.candidatesTokenCount === 'number' && (u.candidatesTokenCount > 0 || acc.outputTokens === 0)) acc.outputTokens = u.candidatesTokenCount;
             if (obj.modelVersion) acc.model = obj.modelVersion;
         }
         // 2. Anthropic Claude streaming & non-streaming
@@ -906,7 +919,9 @@
         }
         if (obj.type === 'message_delta' && obj.usage) {
             acc.provider = 'claude';
-            if (typeof obj.usage.output_tokens === 'number') acc.outputTokens = obj.usage.output_tokens;
+            if (typeof obj.usage.output_tokens === 'number' && (obj.usage.output_tokens > 0 || acc.outputTokens === 0)) {
+                acc.outputTokens = obj.usage.output_tokens;
+            }
         }
         // 3. OpenAI / DeepSeek / OpenRouter / Claude non-streaming `usage`
         if (obj.usage && typeof obj.usage === 'object' && obj.type !== 'message_delta') {
@@ -924,19 +939,19 @@
                 if (!acc.provider) acc.provider = 'openai';
                 // OpenAI & DeepSeek completion_tokens ALREADY includes reasoning_tokens!
                 acc.reasoningIncludedInOutput = true;
-                if (typeof u.prompt_tokens === 'number') acc.promptTokens = u.prompt_tokens;
-                if (typeof u.completion_tokens === 'number') acc.outputTokens = u.completion_tokens;
+                if (typeof u.prompt_tokens === 'number' && (u.prompt_tokens > 0 || acc.promptTokens === 0)) acc.promptTokens = u.prompt_tokens;
+                if (typeof u.completion_tokens === 'number' && (u.completion_tokens > 0 || acc.outputTokens === 0)) acc.outputTokens = u.completion_tokens;
                 const cached =
                     u.prompt_tokens_details?.cached_tokens ??
                     u.prompt_cache_hit_tokens ??
                     u.cached_tokens ??
                     null;
-                if (typeof cached === 'number') acc.cachedTokens = cached;
+                if (typeof cached === 'number' && (cached > 0 || acc.cachedTokens === 0)) acc.cachedTokens = cached;
                 const reas =
                     u.completion_tokens_details?.reasoning_tokens ??
                     u.reasoning_tokens ??
                     null;
-                if (typeof reas === 'number') acc.thoughtsTokens = reas;
+                if (typeof reas === 'number' && (reas > 0 || acc.thoughtsTokens === 0)) acc.thoughtsTokens = reas;
             }
             if (obj.model) acc.model = obj.model;
         }
@@ -1025,7 +1040,7 @@
                 note: `本楼已手动停止生成，已发送输入与已生成片段仍产生费用${isEstimated ? '（接口中断未回传 usage，按实际已收字数估算）' : ''}。`,
             };
         }
-        if (streamErrored || (fr && !/^(STOP|END_TURN|STOP_SEQUENCE)$/.test(fr))) {
+        if (streamErrored || (fr && !/^(STOP|END_TURN|STOP_SEQUENCE|TOOL_CALLS|FUNCTION_CALL|TOOL_USE)$/.test(fr))) {
             return {
                 type: 'stream_cut',
                 tag: `⚡中断计费${estSuffix}`,
@@ -1041,7 +1056,10 @@
         let streamErrored = false;
         const onAbort = () => {
             wasAborted = true;
-            try { reader?.cancel(); } catch {}
+            // Allow already-queued tee chunks (e.g. final cumulative usageMetadata) to drain before cancelling
+            setTimeout(() => {
+                try { reader?.cancel(); } catch {}
+            }, 80);
         };
         if (abortSignal && !abortSignal.aborted) {
             abortSignal.addEventListener('abort', onAbort, { once: true });
@@ -1144,6 +1162,7 @@
             if (acc.promptTokens > 0) {
                 if (acc.outputTokens <= 0 && streamMeta.visibleText.length > 0) {
                     acc.outputTokens = estimateTokensFromText(streamMeta.visibleText);
+                    acc.reasoningIncludedInOutput = false;
                     acc.isEstimated = true;
                 }
                 if (acc.thoughtsTokens <= 0 && streamMeta.thoughtText.length > 0) {
@@ -1209,6 +1228,7 @@
         return {
             ts: rec.ts,
             model: rec.model,
+            source: rec.source || '',
             provider: rec.provider,
             promptTokens: rec.promptTokens,
             cachedTokens: rec.cachedTokens,
@@ -1316,6 +1336,7 @@
         const record = {
             ts: now,
             model,
+            source: src || '',
             modelLabel: pricing.label,
             provider: acc.provider || snap.source || 'api',
             promptTokens: bt.promptTokens,
@@ -1406,8 +1427,8 @@
         if (settings.history.length > 30) settings.history.length = 30;
         saveSettings();
 
-        runtime.lastRecord = record;
         if (isMainChatCall) {
+            runtime.lastRecord = record;
             runtime.pendingAttachRecord = record;
             // Multi-stage retries ensure first cold-start message or slow post-render scripts never miss attachment
             setTimeout(() => tryAttachPendingRecord(null, true, false), 220);
@@ -1440,17 +1461,20 @@
             if (!tailMsg) return;
 
             if (!tailMsg.is_user) {
-                // Tail message IS an AI message! Guard against prematurely overwriting an older pre-request AI bubble
+                const isInPlace = record.reqType === 'swipe' || record.reqType === 'continue';
+                // Guard against prematurely overwriting chat[0] greeting or a previous AI speaker before the new bubble exists
                 if (
                     isFallback &&
-                    record.lastIsUserAtStart &&
+                    !isInPlace &&
                     record.chatLenAtStart > 0 &&
-                    chat.length < record.chatLenAtStart
+                    chat.length <= record.chatLenAtStart
                 ) {
-                    return;
+                    if (!allowUserBubbleOnTrunc || !record.truncInfo || tailMsg?.extra?.cacheRadar) {
+                        return;
+                    }
                 }
                 const existingTs = tailMsg?.extra?.cacheRadar?.ts || 0;
-                if (isFallback && existingTs && (record.ts - existingTs) > 2000 && record.reqType !== 'swipe') {
+                if (isFallback && existingTs && (record.ts - existingTs) > 2000 && !isInPlace) {
                     return;
                 }
                 idx = tailIdx;
@@ -1535,15 +1559,73 @@
 
     function getTurnUsd(turn, settings) {
         if (!turn) return 0;
+        if (typeof turn.promptTokens === 'number' && turn.promptTokens > 0) {
+            const p = getPricing(turn.model, turn.promptTokens, settings, turn.source || '');
+            const bt = computeBillableTokens(turn);
+            return (
+                bt.uncachedTokens * p.inRate +
+                bt.cacheCreateTokens * p.inRate * 1.25 +
+                bt.cachedTokens * p.cacheRate +
+                (bt.visibleOutputTokens + bt.thoughtsTokens) * p.outRate
+            ) / 1e6;
+        }
         if (typeof turn.usd === 'number') return turn.usd;
         const rate = Number(settings.usdToRmb || 6.68);
         return typeof turn.rmb === 'number' ? turn.rmb / rate : 0;
     }
 
-    function buildCostBreakdownHtml(rec, settings) {
+    function getTurnSavedUsd(turn, settings, liveUsd) {
+        if (!turn) return 0;
+        if (typeof turn.promptTokens === 'number' && turn.promptTokens > 0) {
+            const p = getPricing(turn.model, turn.promptTokens, settings, turn.source || '');
+            const bt = computeBillableTokens(turn);
+            const fullUsd = (bt.promptTokens * p.inRate + (bt.visibleOutputTokens + bt.thoughtsTokens) * p.outRate) / 1e6;
+            const u = typeof liveUsd === 'number' ? liveUsd : getTurnUsd(turn, settings);
+            return Math.max(0, fullUsd - u);
+        }
         const rate = Number(settings.usdToRmb || 6.68);
-        const pricing = getPricing(rec.model, rec.promptTokens, settings);
+        return Number(turn.savedUsd ?? (turn.savedRmb ? turn.savedRmb / rate : 0));
+    }
+
+    function stripMoneyText(str) {
+        return String(str || '')
+            .replace(/本楼多花约\s*¥[\d.]+\s*，且/g, '')
+            .replace(/，已触发\s*2\s*倍长上下文计费/g, '')
+            .replace(/计费/g, '');
+    }
+
+    function buildCostBreakdownHtml(rec, settings) {
         const bt = computeBillableTokens(rec);
+        if (settings.hideMoneyMode) {
+            const totalTok = Math.max(1, bt.cachedTokens + bt.uncachedTokens + bt.cacheCreateTokens + bt.visibleOutputTokens + bt.thoughtsTokens);
+            const pctTok = v => Math.max(0, Math.round((v / totalTok) * 100));
+            const tokParts = [
+                { key: 'cache', label: '命中缓存', val: bt.cachedTokens, p: pctTok(bt.cachedTokens), cls: 'stcr-seg-cache', color: '#34d399' },
+                { key: 'in', label: '未命中输入', val: bt.uncachedTokens + bt.cacheCreateTokens, p: pctTok(bt.uncachedTokens + bt.cacheCreateTokens), cls: 'stcr-seg-in', color: '#fbbf24' },
+                { key: 'out', label: '正文输出', val: bt.visibleOutputTokens, p: pctTok(bt.visibleOutputTokens), cls: 'stcr-seg-out', color: '#a78bfa' },
+                { key: 'think', label: '隐藏思考', val: bt.thoughtsTokens, p: pctTok(bt.thoughtsTokens), cls: 'stcr-seg-think', color: '#f87171' },
+            ];
+            const segsHtml = tokParts
+                .filter(x => x.val > 0)
+                .map(x => `<div class="${x.cls}" style="width:${(x.val / totalTok * 100).toFixed(1)}%" title="${x.label} ${x.val.toLocaleString()} tok"></div>`)
+                .join('');
+            const legendHtml = tokParts
+                .filter(x => x.val > 0 || x.key === 'cache')
+                .map(x => `<span class="stcr-bd-item"><span class="stcr-bd-dot" style="background:${x.color}"></span>${x.label} ${(x.val >= 1000 ? (x.val / 1000).toFixed(1) + 'k' : x.val)} (${x.p}%)</span>`)
+                .join('');
+            return `
+            <div class="stcr-breakdown">
+                <div class="stcr-bd-head">
+                    <b>📦 本楼 Token 构成占比</b>
+                    <span style="opacity:0.8;">缓存命中率 ${rec.hitPct.toFixed(1)}%</span>
+                </div>
+                <div class="stcr-bd-bar">${segsHtml}</div>
+                <div class="stcr-bd-legend">${legendHtml}</div>
+            </div>`;
+        }
+
+        const rate = Number(settings.usdToRmb || 6.68);
+        const pricing = getPricing(rec.model, rec.promptTokens, settings, rec.source || '');
         const cacheRmb = (bt.cachedTokens * pricing.cacheRate / 1e6) * rate;
         const uncachedRmb = ((bt.uncachedTokens * pricing.inRate + bt.cacheCreateTokens * pricing.inRate * 1.25) / 1e6) * rate;
         const outRmb = (bt.visibleOutputTokens * pricing.outRate / 1e6) * rate;
@@ -1580,9 +1662,10 @@
 
     function buildPillHtml(rec) {
         const settings = getSettings();
+        const hideMoney = Boolean(settings.hideMoneyMode);
         const rate = Number(settings.usdToRmb || 6.68);
         const liveUsd = getTurnUsd(rec, settings);
-        const liveSavedUsd = Number(rec.savedUsd ?? (rec.savedRmb ? rec.savedRmb / rate : 0));
+        const liveSavedUsd = getTurnSavedUsd(rec, settings, liveUsd);
         const liveFullUsd = liveUsd + liveSavedUsd;
         const liveRmb = liveUsd * rate;
         const liveSavedRmb = liveSavedUsd * rate;
@@ -1592,28 +1675,33 @@
         const hitText = rec.cachedTokens > 0
             ? `缓存 <b>${rec.hitPct.toFixed(0)}%</b>`
             : `缓存 <b>0%</b>`;
-        const saveHtml = liveSavedRmb >= 0.01
+        const saveHtml = (!hideMoney && liveSavedRmb >= 0.01)
             ? `<span class="stcr-save">省¥${liveSavedRmb.toFixed(2)}</span>`
             : '';
-        const truncTagHtml = rec.truncInfo?.tag
-            ? `<span class="stcr-short-tag stcr-tag-trunc">${escapeHtml(rec.truncInfo.tag)}</span>`
+        const rawTruncTag = rec.truncInfo?.tag || '';
+        const displayTruncTag = hideMoney ? rawTruncTag.replace(/仍计费|计费/g, '').replace(/\(估算\)/g, '') : rawTruncTag;
+        const truncTagHtml = displayTruncTag
+            ? `<span class="stcr-short-tag stcr-tag-trunc">${escapeHtml(displayTruncTag)}</span>`
             : '';
         const shortTagHtml = rec.diag?.shortTag
             ? `<span class="stcr-short-tag ${rec.diag.level === 'mid' ? 'stcr-tag-mid' : ''}">${escapeHtml(rec.diag.shortTag)}</span>`
-            : '';
+            : (hideMoney && rec.diag?.code === 'HIT' && !displayTruncTag ? `<span class="stcr-save">健康命中</span>` : '');
         const thoughtWarn = !isExplicitReasoningModel(rec.model) && rec.thoughtsTokens > Number(settings.thoughtsWarnThreshold || 150);
         const lockIcon = (rec.okLockMode === 'auto_injected' || rec.okLockMode === 'preset_builtin' || rec.thoughtsTokens <= 10) ? '🔒' : '';
         const thoughtHtml = thoughtWarn
             ? `<span class="stcr-sep">·</span><span class="stcr-warn-tag">🔴思考 ${rec.thoughtsTokens}</span>`
             : '';
-        const overHtml = rec.over200k ? `<span class="stcr-sep">·</span><span class="stcr-warn-tag">🔴&gt;200K双倍</span>` : '';
-        const origPriceHtml = (liveFullRmb > liveRmb + 0.05)
+        const overHtml = rec.over200k ? `<span class="stcr-sep">·</span><span class="stcr-warn-tag">${hideMoney ? '🔴&gt;200K超长' : '🔴&gt;200K双倍'}</span>` : '';
+        const origPriceHtml = (!hideMoney && liveFullRmb > liveRmb + 0.05)
             ? `<span class="stcr-orig-price">¥${liveFullRmb.toFixed(2)}</span>`
             : '';
         const approxPrefix = rec.isEstimated ? '≈' : '';
         const pillPriceText = settings.showUsd
             ? `${approxPrefix}¥${liveRmb.toFixed(2)} <span style="opacity:0.75;font-weight:500;font-size:11px;">(${approxPrefix}$${liveUsd.toFixed(2)})</span>`
             : `${approxPrefix}¥${liveRmb.toFixed(2)}`;
+        const priceLeadHtml = hideMoney
+            ? ''
+            : `<span class="stcr-cost">${pillPriceText}</span>${origPriceHtml}${saveHtml}<span class="stcr-sep">·</span>`;
         const timingPillHtml = rec.totalMs > 0
             ? `<span class="stcr-sep">·</span><span style="opacity:0.72;font-size:11px;" title="首字 ${fmtSec(rec.ttftMs)} / 完整 ${fmtSec(rec.totalMs)}">${lockIcon}${fmtSec(rec.totalMs)}</span>`
             : (lockIcon ? `<span class="stcr-sep">·</span><span style="opacity:0.72;font-size:11px;">${lockIcon}</span>` : '');
@@ -1627,14 +1715,14 @@
         const fixTipHtml = rec.diag?.fixTip
             ? `<div class="stcr-tip-line">💡 <b>建议：</b>${escapeHtml(rec.diag.fixTip)}</div>`
             : '';
-        const alertsHtml = (rec.diag?.alerts || []).map(a => `<div class="stcr-reason-box">${escapeHtml(a)}</div>`).join('');
+        const alertsHtml = (rec.diag?.alerts || []).map(a => `<div class="stcr-reason-box">${escapeHtml(hideMoney ? stripMoneyText(a) : a)}</div>`).join('');
         const okLockCtaHtml = (rec.diag?.canOfferOkLock && !settings.autoOkLock)
             ? `<button type="button" class="stcr-inline-cta" data-stcr-enable-lock="1">🔒 一键开启 Gemini 4「OK」省思考锁</button>`
             : '';
         const copyDiagCtaHtml = (!reasonOk && rec.diag?.code !== 'BELOW_MIN')
             ? `<button type="button" class="stcr-inline-cta stcr-cta-blue" data-stcr-copy-diag="1">🤖 复制 AI 排障诊断包</button>`
             : '';
-        const advCtaHtml = `<button type="button" class="stcr-inline-cta stcr-cta-blue" data-stcr-open-adv="1">📊 Token 拆分图</button>`;
+        const advCtaHtml = `<button type="button" class="stcr-inline-cta stcr-cta-blue" data-stcr-open-adv="1">📊 ${hideMoney ? 'Token 分布图' : 'Token 拆分图'}</button>`;
         const ctaRowHtml = `<div class="stcr-cta-row">${advCtaHtml}${okLockCtaHtml}${copyDiagCtaHtml}</div>`;
         const diffHtml = rec.diag?.diffSnippet
             ? `<div class="stcr-diff-snippet">${escapeHtml(rec.diag.diffSnippet).replace(/\n/g, '<br>')}</div>`
@@ -1643,7 +1731,7 @@
         let compareHtml = '';
         const base = settings.stats?.baselineTurn;
         const baseUsd = getTurnUsd(base, settings);
-        if (base && rec.isMainChatCall && baseUsd > liveUsd + 0.03 && rec.hitPct >= 65) {
+        if (!hideMoney && base && rec.isMainChatCall && baseUsd > liveUsd + 0.03 && rec.hitPct >= 65) {
             const dropPct = Math.round(((baseUsd - liveUsd) / baseUsd) * 100);
             const tDiff = base.thoughtsTokens > 200 && rec.thoughtsTokens <= 50
                 ? ` ｜ 隐藏思考 ${base.thoughtsTokens} → ${rec.thoughtsTokens} tok`
@@ -1657,14 +1745,19 @@
                 ? '原预设自带'
                 : '未开启';
 
+        const truncNoteStr = rec.truncInfo?.note
+            ? (hideMoney ? rec.truncInfo.note.replace(/，已消耗.*$|，已产生.*$|，已发送.*$|，已跑出.*$/g, '。') : rec.truncInfo.note)
+            : '';
+        const totalTurnTok = bt.promptTokens + bt.visibleOutputTokens + bt.thoughtsTokens;
+        const footerRightHtml = hideMoney
+            ? `<span>本楼总计 <b>${totalTurnTok.toLocaleString()} tok</b></span>`
+            : `<span>原价 ¥${liveFullRmb.toFixed(2)} → <b>${fmtRmbUsd(liveUsd, settings, 3)}</b></span>`;
+
         return `
         <div class="stcr-pill-wrap" data-stcr="1">
-            <div class="stcr-pill ${levelCls}" title="点击展开详细账单与缓存诊断">
+            <div class="stcr-pill ${levelCls}" title="点击展开缓存诊断与 Token 结构">
                 <span class="stcr-dot"></span>
-                <span class="stcr-cost">${pillPriceText}</span>
-                ${origPriceHtml}
-                ${saveHtml}
-                <span class="stcr-sep">·</span>
+                ${priceLeadHtml}
                 <span>${hitText}</span>
                 ${truncTagHtml}
                 ${shortTagHtml}
@@ -1673,7 +1766,7 @@
                 ${timingPillHtml}
             </div>
             <div class="stcr-detail">
-                ${rec.truncInfo?.note ? `<div class="stcr-reason-box" style="margin-top:0;margin-bottom:8px;"><b>⚠️ 截断/中断计费提醒：</b>${escapeHtml(rec.truncInfo.note)}</div>` : ''}
+                ${truncNoteStr ? `<div class="stcr-reason-box" style="margin-top:0;margin-bottom:8px;"><b>⚠️ 截断/中断提醒：</b>${escapeHtml(truncNoteStr)}</div>` : ''}
                 <div class="stcr-reason-box ${reasonOk ? 'stcr-reason-ok' : ''}" style="margin-top:0;margin-bottom:8px;">
                     <b>${reasonOk ? '✅ ' : '🔍 '}</b>${escapeHtml(rec.diag?.reason || '暂无')}
                     ${fixTipHtml}
@@ -1687,7 +1780,7 @@
                 </div>
                 <div style="font-size:11px;opacity:0.74;margin-top:6px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px;">
                     <span>${escapeHtml(rec.model)}${timingMetaStr}</span>
-                    <span>原价 ¥${liveFullRmb.toFixed(2)} → <b>${fmtRmbUsd(liveUsd, settings, 3)}</b></span>
+                    ${footerRightHtml}
                 </div>
                 ${compareHtml}
                 ${alertsHtml}
@@ -1932,18 +2025,22 @@
         });
     }
 
+    function getLatestMainRecord(settings) {
+        if (runtime.lastRecord && runtime.lastRecord.isMainChatCall !== false) {
+            return runtime.lastRecord;
+        }
+        return (settings?.history || []).find(r => r && r.isMainChatCall !== false) || null;
+    }
+
     function hydrateLastTurnFromHistory() {
         try {
             const settings = getSettings();
-            let best = null;
-            if (Array.isArray(settings.history) && settings.history.length > 0) {
-                best = settings.history[0];
-            }
+            let best = (settings.history || []).find(r => r && r.isMainChatCall !== false) || null;
             const chat = getCtx()?.chat;
             if (Array.isArray(chat)) {
                 for (let i = chat.length - 1; i >= Math.max(0, chat.length - 15); i--) {
                     const r = chat[i]?.extra?.cacheRadar;
-                    if (r && r.ts && (!best || r.ts > best.ts)) {
+                    if (r && r.isMainChatCall !== false && r.ts && (!best || r.ts > best.ts)) {
                         best = r;
                         break;
                     }
@@ -1953,8 +2050,7 @@
                 runtime.lastTurnFinishedAt = best.ts;
                 runtime.lastTurnModel = best.model || '';
                 if (!runtime.lastRecord) runtime.lastRecord = best;
-                const p = MODEL_PRICING.find(m => m.match.test(String(best.model || '')));
-                runtime.lastTurnTtlSec = p ? p.defaultTtlSec : 540;
+                runtime.lastTurnTtlSec = getPricing(best.model, 0, settings, best.source || '').defaultTtlSec;
             }
         } catch {}
     }
@@ -2022,7 +2118,7 @@
             positionFloatingChip(chip);
             chip.classList.add('stcr-visible');
             chip.style.display = 'inline-flex';
-            chip.style.zIndex = '9990';
+            chip.style.zIndex = '2500';
             chip.classList.remove('stcr-warm', 'stcr-cooling', 'stcr-cold');
 
             if (!runtime.lastTurnFinishedAt) {
@@ -2085,9 +2181,17 @@
         const st = settings.stats;
         const oai = getCtx()?.chatCompletionSettings;
 
+        const hideMoney = Boolean(settings.hideMoneyMode);
+        const elZenBar = document.getElementById('stcr-zen-bar');
+        const elZenChk = document.getElementById('stcr-opt-hidemoney');
+        if (elZenBar) elZenBar.classList.toggle('stcr-zen-on', hideMoney);
+        if (elZenChk && elZenChk.checked !== hideMoney) elZenChk.checked = hideMoney;
+
+        const elLblLeft = document.getElementById('stcr-kpi-lbl-left');
+        const elLblRight = document.getElementById('stcr-kpi-lbl-right');
         const elTodayCost = document.getElementById('stcr-kpi-today-cost');
         const elTodaySave = document.getElementById('stcr-kpi-today-save');
-        const elTotalSave = document.getElementById('stcr-kpi-total-save');
+        const elSubRightWrap = document.getElementById('stcr-sub-right-wrap');
         const elHitRate = document.getElementById('stcr-kpi-hit-rate');
         const elHealth = document.getElementById('stcr-health-strip');
         const elBalCard = document.getElementById('stcr-balance-card');
@@ -2099,16 +2203,51 @@
         const elCompare = document.getElementById('stcr-compare-card');
         const elLastDiag = document.getElementById('stcr-last-diag');
         const elRateBadge = document.getElementById('stcr-model-rate-info');
+        const elBtnAdv = document.getElementById('stcr-btn-adv');
+        const elBtnCopy = document.getElementById('stcr-btn-copy');
 
-        if (elTodayCost) elTodayCost.textContent = fmtRmbUsd(st.todayUsd, settings, 2);
-        if (elTodaySave) elTodaySave.textContent = fmtRmbUsd(st.todaySavedUsd, settings, 2);
-        if (elTotalSave) elTotalSave.textContent = fmtRmbUsd(st.totalSavedUsd, settings, 2);
-        if (elHitRate) {
-            const pct = st.totalTurns > 0 ? ((st.totalHitTurns / st.totalTurns) * 100).toFixed(0) : '0';
-            elHitRate.textContent = `${pct}% (${st.totalHitTurns}/${st.totalTurns})`;
+        const latestMain = getLatestMainRecord(settings);
+        const totalPct = st.totalTurns > 0 ? ((st.totalHitTurns / st.totalTurns) * 100).toFixed(0) : '0';
+        const todayPct = st.todayTurns > 0 ? ((st.todayHitTurns / st.todayTurns) * 100).toFixed(0) : '0';
+
+        if (hideMoney) {
+            if (elLblLeft) elLblLeft.textContent = '今日有效命中';
+            if (elLblRight) elLblRight.textContent = '最近一楼状态';
+            if (elTodayCost) {
+                elTodayCost.textContent = `${todayPct}% (${st.todayHitTurns}/${st.todayTurns})`;
+                elTodayCost.className = 'stcr-kpi-val stcr-green';
+            }
+            if (elTodaySave) {
+                elTodaySave.textContent = latestMain
+                    ? `缓存 ${latestMain.hitPct.toFixed(0)}% · ${latestMain.thoughtsTokens <= 10 ? '🔒已锁' : `思考${latestMain.thoughtsTokens}`}`
+                    : '待发消息';
+                elTodaySave.className = 'stcr-kpi-val stcr-green';
+            }
+            if (elHitRate) elHitRate.textContent = `${totalPct}% (${st.totalHitTurns}/${st.totalTurns})`;
+            if (elSubRightWrap) elSubRightWrap.innerHTML = `<span class="stcr-green">🌿 已隐藏全部金额</span>`;
+            if (elBtnAdv) elBtnAdv.textContent = '📊 逐楼 Token 分布图';
+            if (elBtnCopy) elBtnCopy.textContent = '📋 复制缓存体检摘要';
+        } else {
+            if (elLblLeft) elLblLeft.textContent = '今日估算实付';
+            if (elLblRight) elLblRight.textContent = '今日缓存已省';
+            if (elTodayCost) {
+                elTodayCost.textContent = fmtRmbUsd(st.todayUsd, settings, 2);
+                elTodayCost.className = 'stcr-kpi-val stcr-gold';
+            }
+            if (elTodaySave) {
+                elTodaySave.textContent = fmtRmbUsd(st.todaySavedUsd, settings, 2);
+                elTodaySave.className = 'stcr-kpi-val stcr-green';
+            }
+            if (elHitRate) elHitRate.textContent = `${totalPct}% (${st.totalHitTurns}/${st.totalTurns})`;
+            if (elSubRightWrap) elSubRightWrap.innerHTML = `累计已省：<b class="stcr-green" id="stcr-kpi-total-save">${fmtRmbUsd(st.totalSavedUsd, settings, 2)}</b>`;
+            if (elBtnAdv) elBtnAdv.textContent = '📊 逐楼费用拆分图';
+            if (elBtnCopy) elBtnCopy.textContent = '📋 复制省钱战报';
         }
 
-        if (elBalCard && elBalVal && elBalSub) {
+        if (elBalCard) {
+            elBalCard.style.display = hideMoney ? 'none' : '';
+        }
+        if (!hideMoney && elBalCard && elBalVal && elBalSub) {
             if (settings.balanceEnabled && typeof settings.balanceUsd === 'number' && Number.isFinite(settings.balanceUsd)) {
                 const rem = settings.balanceUsd;
                 const spent = typeof settings.balanceInitUsd === 'number' ? Math.max(0, settings.balanceInitUsd - rem) : 0;
@@ -2133,11 +2272,12 @@
                     blocks.push(`<span class="stcr-hb" title="暂无"></span>`);
                 } else {
                     const cls = r.hitPct >= 70 ? 'stcr-hb-good' : r.hitPct >= 20 ? 'stcr-hb-mid' : 'stcr-hb-bad';
-                    blocks.push(`<span class="stcr-hb ${cls}" title="${escapeHtml(r.model)} · 缓存 ${r.hitPct}% · ${fmtRmbUsd(getTurnUsd(r, settings), settings, 2)}"></span>`);
+                    const tipExtra = hideMoney ? `思考 ${r.thoughtsTokens} tok` : fmtRmbUsd(getTurnUsd(r, settings), settings, 2);
+                    blocks.push(`<span class="stcr-hb ${cls}" title="${escapeHtml(r.model)} · 缓存 ${r.hitPct}% · ${tipExtra}"></span>`);
                 }
             }
-            elHealth.title = '点击打开「高级视图：逐楼 Token 分布与费用拆分」';
-            elHealth.innerHTML = `<span><b>📶 近10楼缓存健康</b> <span style="opacity:0.65;font-size:10.5px;">点看拆分图 ↗</span></span><span class="stcr-health-blocks">${blocks.join('')}</span>`;
+            elHealth.title = hideMoney ? '点击打开「逐楼 Token 分布与缓存命中视图」' : '点击打开「高级视图：逐楼 Token 分布与费用拆分」';
+            elHealth.innerHTML = `<span><b>📶 近10楼缓存健康</b> <span style="opacity:0.65;font-size:10.5px;">${hideMoney ? '点看分布图 ↗' : '点看拆分图 ↗'}</span></span><span class="stcr-health-blocks">${blocks.join('')}</span>`;
         }
 
         const activeModelNow = getActiveModelName() || runtime.lastRecord?.model || 'gemini-4-argon';
@@ -2168,7 +2308,9 @@
             }
             const multNote = p.mult !== 1 ? ` · 当前渠道(${activeSrcNow})倍率×${p.mult}` : ` · 渠道 ${activeSrcNow} (×1.0)`;
             const reasonNote = isExplicitReasoningModel(activeModelNow) ? ' · 推理模型自动免报思考警报' : '';
-            elRateBadge.textContent = `当前模型：${p.label}（输入 $${p.inRate.toFixed(2)} / 缓存 $${p.cacheRate.toFixed(3)} / 输出 $${p.outRate.toFixed(2)} 每百万tok${multNote}${reasonNote}）`;
+            elRateBadge.textContent = hideMoney
+                ? `当前模型：${p.label}（渠道 ${activeSrcNow}${reasonNote} · 纯看缓存模式已隐藏价格）`
+                : `当前模型：${p.label}（输入 $${p.inRate.toFixed(2)} / 缓存 $${p.cacheRate.toFixed(3)} / 输出 $${p.outRate.toFixed(2)} 每百万tok${multNote}${reasonNote}）`;
         }
 
         if (elLockCard) {
@@ -2200,52 +2342,56 @@
             `;
         }
         if (elCompare) {
-            const base = st.baselineTurn;
-            const opt = st.optimizedTurn;
-            const baseUsd = getTurnUsd(base, settings);
-            const optUsd = getTurnUsd(opt, settings);
-            if (base && opt && baseUsd > optUsd + 0.008) {
-                const dropPct = Math.round(((baseUsd - optUsd) / baseUsd) * 100);
-                const baseTime = base.totalMs ? `<div style="font-size:11px;opacity:0.75;">⏱ 首字 ${fmtSec(base.ttftMs)} / 共 ${fmtSec(base.totalMs)}</div>` : '';
-                const optTime = opt.totalMs ? `<div style="font-size:11px;opacity:0.85;">⏱ 首字 ${fmtSec(opt.ttftMs)} / 共 ${fmtSec(opt.totalMs)}</div>` : '';
-                elCompare.style.display = 'block';
-                elCompare.innerHTML = `
-                    <div><b>📊 优化前后实测对比</b> <span class="stcr-accent-good" style="font-weight:700;">单楼直降 ${dropPct}%</span></div>
-                    <div class="stcr-compare-grid">
-                        <div class="stcr-compare-col">
-                            <div style="opacity:0.72;font-size:11px;">优化前（基线楼）</div>
-                            <div><b>${fmtRmbUsd(baseUsd, settings, 2)}</b> / 楼</div>
-                            <div style="font-size:11px;opacity:0.82;">缓存 ${base.hitPct}% · 思考 ${base.thoughtsTokens}</div>
-                            ${baseTime}
-                        </div>
-                        <div class="stcr-compare-arrow">→</div>
-                        <div class="stcr-compare-col">
-                            <div class="stcr-accent-good" style="font-size:11px;font-weight:700;">优化后（命中楼）</div>
-                            <div class="stcr-accent-good"><b>${fmtRmbUsd(optUsd, settings, 2)}</b> / 楼</div>
-                            <div style="font-size:11px;opacity:0.86;">缓存 ${opt.hitPct}% · 思考 ${opt.thoughtsTokens}</div>
-                            ${optTime}
-                        </div>
-                    </div>
-                `;
+            if (hideMoney) {
+                elCompare.style.display = 'none';
             } else {
-                const last = runtime.lastRecord || settings.history?.[0];
-                const lastUsd = getTurnUsd(last, settings);
-                const lastSavedUsd = Number(last?.savedUsd ?? 0);
-                if (last && lastSavedUsd > 0.008) {
-                    const fullUsd = lastUsd + lastSavedUsd;
-                    const dropPct = Math.round((lastSavedUsd / fullUsd) * 100);
+                const base = st.baselineTurn;
+                const opt = st.optimizedTurn;
+                const baseUsd = getTurnUsd(base, settings);
+                const optUsd = getTurnUsd(opt, settings);
+                if (base && opt && baseUsd > optUsd + 0.008) {
+                    const dropPct = Math.round(((baseUsd - optUsd) / baseUsd) * 100);
+                    const baseTime = base.totalMs ? `<div style="font-size:11px;opacity:0.75;">⏱ 首字 ${fmtSec(base.ttftMs)} / 共 ${fmtSec(base.totalMs)}</div>` : '';
+                    const optTime = opt.totalMs ? `<div style="font-size:11px;opacity:0.85;">⏱ 首字 ${fmtSec(opt.ttftMs)} / 共 ${fmtSec(opt.totalMs)}</div>` : '';
                     elCompare.style.display = 'block';
                     elCompare.innerHTML = `
-                        <div><b>📊 本楼省钱对比</b> <span class="stcr-accent-good" style="font-weight:700;">立省 ${dropPct}% (${fmtRmbUsd(lastSavedUsd, settings, 2)})</span></div>
-                        <div style="margin-top:3px;opacity:0.88;">无缓存原价 ${fmtRmbUsd(fullUsd, settings, 2)} → 实付 <b>${fmtRmbUsd(lastUsd, settings, 2)}</b>（缓存 ${last.hitPct}% · 思考 ${last.thoughtsTokens} tok）</div>
+                        <div><b>📊 优化前后实测对比</b> <span class="stcr-accent-good" style="font-weight:700;">单楼直降 ${dropPct}%</span></div>
+                        <div class="stcr-compare-grid">
+                            <div class="stcr-compare-col">
+                                <div style="opacity:0.72;font-size:11px;">优化前（基线楼）</div>
+                                <div><b>${fmtRmbUsd(baseUsd, settings, 2)}</b> / 楼</div>
+                                <div style="font-size:11px;opacity:0.82;">缓存 ${base.hitPct}% · 思考 ${base.thoughtsTokens}</div>
+                                ${baseTime}
+                            </div>
+                            <div class="stcr-compare-arrow">→</div>
+                            <div class="stcr-compare-col">
+                                <div class="stcr-accent-good" style="font-size:11px;font-weight:700;">优化后（命中楼）</div>
+                                <div class="stcr-accent-good"><b>${fmtRmbUsd(optUsd, settings, 2)}</b> / 楼</div>
+                                <div style="font-size:11px;opacity:0.86;">缓存 ${opt.hitPct}% · 思考 ${opt.thoughtsTokens}</div>
+                                ${optTime}
+                            </div>
+                        </div>
                     `;
                 } else {
-                    elCompare.style.display = 'none';
+                    const last = latestMain;
+                    const lastUsd = getTurnUsd(last, settings);
+                    const lastSavedUsd = getTurnSavedUsd(last, settings, lastUsd);
+                    if (last && lastSavedUsd > 0.008) {
+                        const fullUsd = lastUsd + lastSavedUsd;
+                        const dropPct = Math.round((lastSavedUsd / fullUsd) * 100);
+                        elCompare.style.display = 'block';
+                        elCompare.innerHTML = `
+                            <div><b>📊 本楼省钱对比</b> <span class="stcr-accent-good" style="font-weight:700;">立省 ${dropPct}% (${fmtRmbUsd(lastSavedUsd, settings, 2)})</span></div>
+                            <div style="margin-top:3px;opacity:0.88;">无缓存原价 ${fmtRmbUsd(fullUsd, settings, 2)} → 实付 <b>${fmtRmbUsd(lastUsd, settings, 2)}</b>（缓存 ${last.hitPct}% · 思考 ${last.thoughtsTokens} tok）</div>
+                        `;
+                    } else {
+                        elCompare.style.display = 'none';
+                    }
                 }
             }
         }
         if (elLastDiag) {
-            const last = runtime.lastRecord || settings.history?.[0];
+            const last = latestMain;
             if (last && last.diag) {
                 const icon = last.diag.code === 'HIT' ? '✅' : '🔍';
                 const showDiagBtn = last.diag.code !== 'HIT' && last.diag.code !== 'BELOW_MIN';
@@ -2260,7 +2406,7 @@
                     copyTextReliable(txt, '已复制本楼 AI 排障诊断包！');
                 });
             } else {
-                elLastDiag.innerHTML = `<div style="opacity:0.78;">🔍 尚未收到新账单：历史旧回复不含 API 账单数据，<b>发送下一条新消息后</b>，每条 AI 回复正文下方会自动显示「账单胶囊」（下方开关可随时显示/隐藏）。</div>`;
+                elLastDiag.innerHTML = `<div style="opacity:0.78;">🔍 尚未收到新回复记录：历史旧回复不含缓存统计，<b>发送下一条新消息后</b>，每条 AI 回复正文下方会自动显示「${hideMoney ? '缓存状态胶囊' : '账单胶囊'}」。</div>`;
             }
         }
     }
@@ -2314,10 +2460,10 @@
             if (!rec || rec.isMainChatCall === false) continue;
             fromChat.push({
                 floor: i,
-                label: `#${i}`,
+                label: m.is_user ? `#${i}⚠` : `#${i}`,
                 rec,
-                mes: String(m.mes || ''),
-                reasoning: String(m.extra?.reasoning || ''),
+                mes: m.is_user ? '' : String(m.mes || ''),
+                reasoning: m.is_user ? '' : String(m.extra?.reasoning || ''),
             });
         }
         if (fromChat.length > 0) {
@@ -2339,7 +2485,7 @@
     function estimateTurnAnatomy(turn, settings) {
         const rec = turn.rec;
         const rate = Number(settings.usdToRmb || 6.68);
-        const pricing = getPricing(rec.model, rec.promptTokens, settings);
+        const pricing = getPricing(rec.model, rec.promptTokens, settings, rec.source || '');
         const bt = computeBillableTokens(rec);
 
         const cacheRmb = (bt.cachedTokens * pricing.cacheRate / 1e6) * rate;
@@ -2461,11 +2607,21 @@
 
         function renderAll() {
             const settings = getSettings();
+            const hideMoney = Boolean(settings.hideMoneyMode);
+            if (hideMoney) chartMode = 'tok';
             const selTurn = turns[selectedIdx];
             const a = estimateTurnAnatomy(selTurn, settings);
             const rec = selTurn.rec;
+            const titleEl = overlay.querySelector('.stcr-adv-title');
+            if (titleEl) {
+                titleEl.textContent = hideMoney
+                    ? '📊 高级视图 · 每条请求 Token 结构与缓存命中分布'
+                    : '📊 高级视图 · 每条请求 Token 分布与费用拆分';
+            }
             if (metaEl) {
-                metaEl.textContent = `当前聊天已采集 ${turns.length} 轮主对话 · 模型 ${rec.model} · 汇率 ${settings.usdToRmb}`;
+                metaEl.textContent = hideMoney
+                    ? `当前聊天已采集 ${turns.length} 轮主对话 · 模型 ${rec.model} · 🌿 纯看缓存模式`
+                    : `当前聊天已采集 ${turns.length} 轮主对话 · 模型 ${rec.model} · 汇率 ${settings.usdToRmb}`;
             }
 
             const pTokC = (a.bt.cachedTokens / a.totalTok * 100);
@@ -2480,7 +2636,7 @@
                 <div class="stcr-adv-row">
                     <div class="stcr-adv-rname"><span class="stcr-adv-dot" style="background:${color}"></span>${escapeHtml(name)}</div>
                     <div class="stcr-adv-mtrack"><div class="stcr-adv-mfill" style="width:${Math.max(1, (tok / maxRowTok) * 100).toFixed(1)}%;background:${color}"></div></div>
-                    <div class="stcr-adv-rnum">${tok.toLocaleString()} <span class="stcr-adv-rcost">¥${rmb.toFixed(3)}</span></div>
+                    <div class="stcr-adv-rnum">${tok.toLocaleString()}${hideMoney ? ' tok' : ` <span class="stcr-adv-rcost">¥${rmb.toFixed(3)}</span>`}</div>
                 </div>`;
 
             // Build per-turn stacked bars
@@ -2516,17 +2672,25 @@
             }).join('');
 
             const diagTag = rec.diag?.shortTag || (rec.hitPct >= 75 ? '健康命中' : (rec.hitPct > 0 ? '部分命中' : '未命中'));
+            const rmbCompareTrackHtml = hideMoney ? '' : `
+                    <div class="stcr-adv-dual-lbl"><span><b>按真实花费</b>（¥${a.totalRmb.toFixed(2)}）</span><span class="stcr-adv-csub">输出单价通常为缓存的 100 倍</span></div>
+                    <div class="stcr-adv-track">
+                        ${pRmbC > 0 ? `<div class="stcr-adv-seg" style="width:${pRmbC.toFixed(1)}%;background:#10b981;">${pRmbC >= 10 ? `${pRmbC.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pRmbU > 0 ? `<div class="stcr-adv-seg" style="width:${pRmbU.toFixed(1)}%;background:#f59e0b;">${pRmbU >= 14 ? `未命中 ${pRmbU.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pRmbO > 0 ? `<div class="stcr-adv-seg" style="width:${pRmbO.toFixed(1)}%;background:#8b5cf6;">${pRmbO >= 16 ? `输出 ${pRmbO.toFixed(1)}% (¥${(a.outRmb + a.thinkRmb).toFixed(2)})` : ''}</div>` : ''}
+                    </div>`;
+
             body.innerHTML = `
                 <div class="stcr-adv-card">
                     <div class="stcr-adv-chead">
-                        <div class="stcr-adv-ctitle">选中楼层（${escapeHtml(selTurn.label)}）Token 占比 vs 费用占比反差</div>
-                        <div class="stcr-adv-csub">总计 ${a.totalTok.toLocaleString()} tok · 实付 ¥${a.totalRmb.toFixed(2)}${a.savedRmb >= 0.01 ? `（省 ¥${a.savedRmb.toFixed(2)}）` : ''}</div>
+                        <div class="stcr-adv-ctitle">选中楼层（${escapeHtml(selTurn.label)}）${hideMoney ? 'Token 结构与缓存命中占比' : 'Token 占比 vs 费用占比反差'}</div>
+                        <div class="stcr-adv-csub">总计 ${a.totalTok.toLocaleString()} tok${hideMoney ? ` · 命中 ${rec.hitPct}%` : ` · 实付 ¥${a.totalRmb.toFixed(2)}${a.savedRmb >= 0.01 ? `（省 ¥${a.savedRmb.toFixed(2)}）` : ''}`}</div>
                     </div>
                     <div class="stcr-adv-kpis">
-                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">命中缓存输入</div><div class="stcr-adv-kv" style="color:#34d399;">${a.bt.cachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokC.toFixed(1)}% · 花 ¥${a.cacheRmb.toFixed(2)}</div></div>
-                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">未命中全价输入</div><div class="stcr-adv-kv" style="color:#fbbf24;">${a.bt.uncachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokU.toFixed(1)}% · 花 ¥${a.uncachedRmb.toFixed(2)}</div></div>
-                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">正文+思维链输出</div><div class="stcr-adv-kv" style="color:#a78bfa;">${a.bt.visibleOutputTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokO.toFixed(1)}% · 花 ¥${a.outRmb.toFixed(2)}</div></div>
-                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">原生隐藏思考</div><div class="stcr-adv-kv" style="color:#f87171;">${a.bt.thoughtsTokens.toLocaleString()}</div><div class="stcr-adv-ks">花 ¥${a.thinkRmb.toFixed(2)}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">命中缓存输入</div><div class="stcr-adv-kv" style="color:#34d399;">${a.bt.cachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokC.toFixed(1)}%${hideMoney ? '' : ` · 花 ¥${a.cacheRmb.toFixed(2)}`}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">未命中输入</div><div class="stcr-adv-kv" style="color:#fbbf24;">${a.bt.uncachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokU.toFixed(1)}%${hideMoney ? '' : ` · 花 ¥${a.uncachedRmb.toFixed(2)}`}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">正文+思维链输出</div><div class="stcr-adv-kv" style="color:#a78bfa;">${a.bt.visibleOutputTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokO.toFixed(1)}%${hideMoney ? '' : ` · 花 ¥${a.outRmb.toFixed(2)}`}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">原生隐藏思考</div><div class="stcr-adv-kv" style="color:#f87171;">${a.bt.thoughtsTokens.toLocaleString()}</div><div class="stcr-adv-ks">${hideMoney ? (a.bt.thoughtsTokens <= 10 ? '已压锁' : '建议加锁') : `花 ¥${a.thinkRmb.toFixed(2)}`}</div></div>
                     </div>
                     <div class="stcr-adv-dual-lbl"><span><b>按 Token 数量</b></span><span class="stcr-adv-csub">命中率 ${rec.hitPct}%</span></div>
                     <div class="stcr-adv-track">
@@ -2534,12 +2698,7 @@
                         ${pTokU > 0 ? `<div class="stcr-adv-seg" style="width:${pTokU.toFixed(1)}%;background:#f59e0b;">${pTokU >= 10 ? `${pTokU.toFixed(1)}%` : ''}</div>` : ''}
                         ${pTokO > 0 ? `<div class="stcr-adv-seg" style="width:${pTokO.toFixed(1)}%;background:#8b5cf6;">${pTokO >= 10 ? `${pTokO.toFixed(1)}%` : ''}</div>` : ''}
                     </div>
-                    <div class="stcr-adv-dual-lbl"><span><b>按真实花费</b>（¥${a.totalRmb.toFixed(2)}）</span><span class="stcr-adv-csub">输出单价通常为缓存的 100 倍</span></div>
-                    <div class="stcr-adv-track">
-                        ${pRmbC > 0 ? `<div class="stcr-adv-seg" style="width:${pRmbC.toFixed(1)}%;background:#10b981;">${pRmbC >= 10 ? `${pRmbC.toFixed(1)}%` : ''}</div>` : ''}
-                        ${pRmbU > 0 ? `<div class="stcr-adv-seg" style="width:${pRmbU.toFixed(1)}%;background:#f59e0b;">${pRmbU >= 14 ? `未命中 ${pRmbU.toFixed(1)}%` : ''}</div>` : ''}
-                        ${pRmbO > 0 ? `<div class="stcr-adv-seg" style="width:${pRmbO.toFixed(1)}%;background:#8b5cf6;">${pRmbO >= 16 ? `输出 ${pRmbO.toFixed(1)}% (¥${(a.outRmb + a.thinkRmb).toFixed(2)})` : ''}</div>` : ''}
-                    </div>
+                    ${rmbCompareTrackHtml}
                 </div>
 
                 <div class="stcr-adv-card">
@@ -2548,18 +2707,18 @@
                         <div class="stcr-adv-csub">基于实测用量与当前预设/对话结构估算</div>
                     </div>
                     ${a.bt.cachedTokens > 0 ? `
-                    <div class="stcr-adv-sec"><span>🟢 命中前缀缓存区（$${a.pricing.cacheRate.toFixed(3)}/1M）</span><span>${a.bt.cachedTokens.toLocaleString()} tok · ¥${a.cacheRmb.toFixed(2)}</span></div>
+                    <div class="stcr-adv-sec"><span>🟢 命中前缀缓存区${hideMoney ? '' : `（$${a.pricing.cacheRate.toFixed(3)}/1M）`}</span><span>${a.bt.cachedTokens.toLocaleString()} tok${hideMoney ? '' : ` · ¥${a.cacheRmb.toFixed(2)}`}</span></div>
                     <div class="stcr-adv-rows">
                         ${a.cachedSysTok > 0 ? barRow('#0ea5e9', '前置系统+世界书', a.cachedSysTok, a.rmbOf(a.cachedSysTok, a.pricing.cacheRate)) : ''}
                         ${a.cachedHistTok > 0 ? barRow('#10b981', '已缓存历史+总结', a.cachedHistTok, a.rmbOf(a.cachedHistTok, a.pricing.cacheRate)) : ''}
                     </div>` : ''}
                     ${a.bt.uncachedTokens > 0 ? `
-                    <div class="stcr-adv-sec"><span>🟡 未命中全价输入区（$${a.pricing.inRate.toFixed(2)}/1M）</span><span>${a.bt.uncachedTokens.toLocaleString()} tok · ¥${a.uncachedRmb.toFixed(2)}</span></div>
+                    <div class="stcr-adv-sec"><span>🟡 未命中输入区${hideMoney ? '' : `（$${a.pricing.inRate.toFixed(2)}/1M）`}</span><span>${a.bt.uncachedTokens.toLocaleString()} tok${hideMoney ? '' : ` · ¥${a.uncachedRmb.toFixed(2)}`}</span></div>
                     <div class="stcr-adv-rows">
                         ${a.estPostTok > 0 ? barRow('#f59e0b', '后置未缓存规则', a.estPostTok, a.rmbOf(a.estPostTok, a.pricing.inRate)) : ''}
                         ${a.uncachedNewTok > 0 ? barRow('#fb923c', '新增对话/重算段', a.uncachedNewTok, a.rmbOf(a.uncachedNewTok, a.pricing.inRate)) : ''}
                     </div>` : ''}
-                    <div class="stcr-adv-sec"><span>🟣 本楼输出区（$${a.pricing.outRate.toFixed(2)}/1M）</span><span>${(a.bt.visibleOutputTokens + a.bt.thoughtsTokens).toLocaleString()} tok · ¥${(a.outRmb + a.thinkRmb).toFixed(2)}</span></div>
+                    <div class="stcr-adv-sec"><span>🟣 本楼输出区${hideMoney ? '' : `（$${a.pricing.outRate.toFixed(2)}/1M）`}</span><span>${(a.bt.visibleOutputTokens + a.bt.thoughtsTokens).toLocaleString()} tok${hideMoney ? '' : ` · ¥${(a.outRmb + a.thinkRmb).toFixed(2)}`}</span></div>
                     <div class="stcr-adv-rows">
                         ${barRow('#8b5cf6', '小说正文输出', a.outBodyTok, a.rmbOf(a.outBodyTok, a.pricing.outRate))}
                         ${a.outCotTok > 0 ? barRow('#ec4899', '外显思维链', a.outCotTok, a.rmbOf(a.outCotTok, a.pricing.outRate)) : ''}
@@ -2574,10 +2733,11 @@
                             <div class="stcr-adv-ctitle">最近 ${turns.length} 条请求逐楼走势</div>
                             <div class="stcr-adv-csub">点击任意柱子切换上方拆解</div>
                         </div>
+                        ${hideMoney ? '' : `
                         <div class="stcr-adv-tabs">
                             <button type="button" class="stcr-adv-tbtn ${chartMode === 'tok' ? 'stcr-active' : ''}" data-stcr-cmode="tok">Token 分布</button>
                             <button type="button" class="stcr-adv-tbtn ${chartMode === 'rmb' ? 'stcr-active' : ''}" data-stcr-cmode="rmb">实付费用 (¥)</button>
-                        </div>
+                        </div>`}
                     </div>
                     <div class="stcr-adv-chart">
                         <div class="stcr-adv-yaxis">${yLabels.map(l => `<span>${l}</span>`).join('')}</div>
@@ -2589,8 +2749,9 @@
                             <div class="stcr-adv-csub" style="margin-top:2px;">${escapeHtml(rec.diag?.reason || '')}</div>
                         </div>
                         <div style="text-align:right;font-family:ui-monospace,Menlo,Consolas,monospace;">
-                            <div style="font-size:14px;font-weight:800;color:#fef08a;">¥${a.totalRmb.toFixed(2)}</div>
-                            <div class="stcr-adv-csub">${a.savedRmb >= 0.01 ? `省 ¥${a.savedRmb.toFixed(2)}` : '未吃缓存'}</div>
+                            ${hideMoney
+                                ? `<div style="font-size:14px;font-weight:800;color:#34d399;">命中 ${rec.hitPct}%</div><div class="stcr-adv-csub">${a.totalTok.toLocaleString()} tok</div>`
+                                : `<div style="font-size:14px;font-weight:800;color:#fef08a;">¥${a.totalRmb.toFixed(2)}</div><div class="stcr-adv-csub">${a.savedRmb >= 0.01 ? `省 ¥${a.savedRmb.toFixed(2)}` : '未吃缓存'}</div>`}
                         </div>
                     </div>
                 </div>
@@ -2637,17 +2798,21 @@
                         <button type="button" class="stcr-theme-btn ${settings.theme === 'amethyst' ? 'stcr-active' : ''}" data-theme="amethyst">🔮 微醺紫</button>
                     </div>
                 </div>
+                <label class="stcr-zen-bar ${settings.hideMoneyMode ? 'stcr-zen-on' : ''}" id="stcr-zen-bar" for="stcr-opt-hidemoney">
+                    <span><b>🌿 纯看缓存模式</b> <span style="opacity:0.78;font-size:11px;">隐藏全部金额与省钱数字 · 防看钱焦虑</span></span>
+                    <input type="checkbox" id="stcr-opt-hidemoney" ${settings.hideMoneyMode ? 'checked' : ''} />
+                </label>
                 <div class="stcr-stream-warn" id="stcr-stream-warn" style="display:none;"></div>
 
                 <!-- 1. Primary Hero Focus Card: Today's Spend vs Saved + Live Keepalive Strip -->
                 <div class="stcr-focus-hero">
                     <div class="stcr-kpi-grid" style="margin-bottom:6px;">
-                        <div class="stcr-kpi stcr-kpi-main"><div class="stcr-kpi-label">今日估算实付</div><div class="stcr-kpi-val stcr-gold" style="font-size:18px;" id="stcr-kpi-today-cost">¥0.00</div></div>
-                        <div class="stcr-kpi stcr-kpi-main"><div class="stcr-kpi-label">今日缓存已省</div><div class="stcr-kpi-val stcr-green" style="font-size:18px;" id="stcr-kpi-today-save">¥0.00</div></div>
+                        <div class="stcr-kpi stcr-kpi-main"><div class="stcr-kpi-label" id="stcr-kpi-lbl-left">今日估算实付</div><div class="stcr-kpi-val stcr-gold" style="font-size:18px;" id="stcr-kpi-today-cost">¥0.00</div></div>
+                        <div class="stcr-kpi stcr-kpi-main"><div class="stcr-kpi-label" id="stcr-kpi-lbl-right">今日缓存已省</div><div class="stcr-kpi-val stcr-green" style="font-size:18px;" id="stcr-kpi-today-save">¥0.00</div></div>
                     </div>
                     <div class="stcr-sub-kpis">
                         <span>有效命中：<b id="stcr-kpi-hit-rate">0%</b></span>
-                        <span>累计已省：<b class="stcr-green" id="stcr-kpi-total-save">¥0.00</b></span>
+                        <span id="stcr-sub-right-wrap">累计已省：<b class="stcr-green" id="stcr-kpi-total-save">¥0.00</b></span>
                     </div>
                 </div>
 
@@ -2778,6 +2943,20 @@
             saveSettings();
             updateDashboardUI();
         });
+        document.getElementById('stcr-opt-hidemoney')?.addEventListener('change', (e) => {
+            getSettings().hideMoneyMode = Boolean(e.target.checked);
+            saveSettings();
+            updateDashboardUI();
+            renderAllSavedPillsInChat();
+            if (typeof toastr !== 'undefined') {
+                toastr.info(
+                    e.target.checked
+                        ? '🌿 已开启纯看缓存模式：所有金额与省钱数字已隐藏，安心看剧情～'
+                        : '已恢复显示每楼账单金额与省钱统计',
+                    '账单雷达',
+                );
+            }
+        });
         document.getElementById('stcr-opt-oklock')?.addEventListener('change', (e) => {
             getSettings().autoOkLock = e.target.checked;
             saveSettings();
@@ -2878,7 +3057,16 @@
         });
         document.getElementById('stcr-btn-copy')?.addEventListener('click', async () => {
             const s = getSettings();
-            const last = runtime.lastRecord || s.history?.[0];
+            const last = getLatestMainRecord(s);
+            if (s.hideMoneyMode) {
+                const zenSummary = [
+                    `🌿 酒馆缓存雷达 ST-CacheRadar（纯看缓存模式）`,
+                    `今日有效命中：${s.stats.todayHitTurns}/${s.stats.todayTurns} 楼 ｜ 累计有效命中：${s.stats.totalHitTurns}/${s.stats.totalTurns} 楼`,
+                    last ? `最近一楼：${last.model} ｜ 缓存 ${last.hitPct}% ｜ 隐藏思考 ${last.thoughtsTokens} tok${last.totalMs ? ` ｜ 首字 ${fmtSec(last.ttftMs)} / 共 ${fmtSec(last.totalMs)}` : ''}` : '',
+                ].filter(Boolean).join('\n');
+                copyTextReliable(zenSummary, '已复制缓存体检摘要到剪贴板！');
+                return;
+            }
             const base = s.stats.baselineTurn;
             const opt = s.stats.optimizedTurn;
             const baseUsd = getTurnUsd(base, s);
@@ -2891,7 +3079,7 @@
                 compareLine,
                 `今日估算花费：${fmtRmbUsd(s.stats.todayUsd, s, 2)} ｜ 今日缓存省下：${fmtRmbUsd(s.stats.todaySavedUsd, s, 2)}`,
                 `累计缓存已省：${fmtRmbUsd(s.stats.totalSavedUsd, s, 2)}（有效命中 ${s.stats.totalHitTurns}/${s.stats.totalTurns} 楼）`,
-                last ? `最近一楼：${last.model} ｜ 缓存 ${last.hitPct}% (省 ${fmtRmbUsd(last.savedUsd || 0, s, 2)}) ｜ 隐藏思考 ${last.thoughtsTokens} tok${last.totalMs ? ` ｜ 首字 ${fmtSec(last.ttftMs)} / 共 ${fmtSec(last.totalMs)}` : ''} ｜ 本楼 ${fmtRmbUsd(getTurnUsd(last, s), s, 3)}` : '',
+                last ? `最近一楼：${last.model} ｜ 缓存 ${last.hitPct}% (省 ${fmtRmbUsd(getTurnSavedUsd(last, s), s, 2)}) ｜ 隐藏思考 ${last.thoughtsTokens} tok${last.totalMs ? ` ｜ 首字 ${fmtSec(last.ttftMs)} / 共 ${fmtSec(last.totalMs)}` : ''} ｜ 本楼 ${fmtRmbUsd(getTurnUsd(last, s), s, 3)}` : '',
             ].filter(Boolean).join('\n');
             copyTextReliable(summary, '已复制省钱战报到剪贴板！');
         });
@@ -2953,8 +3141,10 @@
                 (!bLastHash || s.lastMsgHash === bLastHash)
             );
             if (idx >= 0) {
+                const matched = runtime.pendingSnapshots.splice(idx, 1)[0];
+                if (matched?.isMainType) runtime.awaitingMainFetch = false;
                 pushDebugLog('fetch_match', `mode=strict model=${bModel || '?'} msgs=${bCount}`);
-                return runtime.pendingSnapshots.splice(idx, 1)[0];
+                return matched;
             }
 
             // Fallback 1: another extension (e.g. ST-Prompt-Template / JS-Slash-Runner) mutated messages or took >5s on first cold turn!
@@ -2967,6 +3157,7 @@
                 );
                 if (recentIdx >= 0) {
                     const baseSnap = runtime.pendingSnapshots.splice(recentIdx, 1)[0];
+                    runtime.awaitingMainFetch = false;
                     pushDebugLog('fetch_match', `mode=fallback_main(post-EJS) model=${bModel || baseSnap.model} msgs=${baseSnap.totalMsgCount}->${bCount}`);
                     const finalSnap = buildRequestSnapshot({
                         ...parsedBody,
@@ -2982,9 +3173,19 @@
                     return finalSnap;
                 }
 
-                // Fallback 2: First-entry generation where GENERATION_STARTED fired or body clearly represents main chat (not a quiet/json_schema side call)
+                // Fallback 2: One-shot first-entry main generation reconstruction (requires ST's char_name+user_name payload signature)
                 const bodyType = String(parsedBody.type || '').toLowerCase();
-                if (runtime.inFlightMainGen && bodyType !== 'quiet' && bodyType !== 'impersonate') {
+                const looksLikeStMainPayload =
+                    ('char_name' in parsedBody && 'user_name' in parsedBody) ||
+                    ['normal', 'swipe', 'regenerate', 'continue', 'group_chat'].includes(bodyType);
+                if (
+                    runtime.awaitingMainFetch &&
+                    looksLikeStMainPayload &&
+                    bodyType !== 'quiet' &&
+                    bodyType !== 'impersonate' &&
+                    modelsRoughlyMatch(bModel, getActiveModelName())
+                ) {
+                    runtime.awaitingMainFetch = false;
                     pushDebugLog('fetch_match', `mode=reconstructed_main model=${bModel || '?'} msgs=${bCount}`);
                     return buildRequestSnapshot({
                         ...parsedBody,
@@ -3017,7 +3218,9 @@
 
         // Compressed body (Blob/Uint8Array from requestCompression): pop oldest main snapshot within 90s
         if (runtime.pendingSnapshots.length > 0) {
-            return runtime.pendingSnapshots.shift();
+            const shifted = runtime.pendingSnapshots.shift();
+            if (shifted?.isMainType) runtime.awaitingMainFetch = false;
+            return shifted;
         }
         return null;
     }
@@ -3076,9 +3279,12 @@
         }
         runtime.chatObserverTarget = chatEl;
         runtime.chatObserver = new MutationObserver((mutations) => {
-            // Ignore mutations caused solely by our own .stcr-pill-wrap nodes
+            // Ignore our own .stcr-pill-wrap nodes AND high-frequency token streaming inside .mes_text/.mes_reasoning
             let relevant = false;
             for (const m of mutations) {
+                if (!runtime.pendingAttachRecord && m.target?.closest?.('.mes_text, .mes_reasoning, .mes_timer, .stcr-pill-wrap')) {
+                    continue;
+                }
                 for (const n of m.addedNodes) {
                     if (n.nodeType === 1 && !n.classList?.contains('stcr-pill-wrap') && !n.closest?.('.stcr-pill-wrap')) {
                         relevant = true;
@@ -3106,7 +3312,7 @@
                 if (dryRun) return;
                 const t = String(type || 'normal').toLowerCase();
                 if (t !== 'quiet' && t !== 'impersonate') {
-                    runtime.inFlightMainGen = true;
+                    runtime.awaitingMainFetch = true;
                     runtime.mainGenReqType = t;
                 }
             });
@@ -3147,9 +3353,23 @@
         if (eventTypes.MESSAGE_SWIPED) {
             eventSource.on(eventTypes.MESSAGE_SWIPED, (mesId) => {
                 try {
+                    const msg = getCtx()?.chat?.[mesId];
+                    const sid = msg?.swipe_id;
+                    const hasSwipeSlot = Array.isArray(msg?.swipe_info) && typeof sid === 'number';
+                    const swipeRec = hasSwipeSlot
+                        ? (msg.swipe_info[sid]?.extra?.cacheRadar || null)
+                        : (msg?.extra?.cacheRadar || null);
+                    if (!swipeRec && msg?.extra?.cacheRadar) {
+                        delete msg.extra.cacheRadar;
+                    }
                     setTimeout(() => {
-                        const rec = getCtx()?.chat?.[mesId]?.extra?.cacheRadar;
-                        if (rec) renderPillForMessage(mesId, rec);
+                        const curMsg = getCtx()?.chat?.[mesId];
+                        const curRec = curMsg?.extra?.cacheRadar;
+                        if (curRec) {
+                            renderPillForMessage(mesId, curRec);
+                        } else {
+                            document.querySelectorAll(`.mes[mesid="${mesId}"] .stcr-pill-wrap[data-stcr="1"]`).forEach(n => n.remove());
+                        }
                     }, 120);
                 } catch {}
             });
@@ -3157,7 +3377,7 @@
 
         if (eventTypes.GENERATION_STOPPED) {
             eventSource.on(eventTypes.GENERATION_STOPPED, () => {
-                runtime.inFlightMainGen = false;
+                runtime.awaitingMainFetch = false;
                 setTimeout(() => tryAttachPendingRecord(null, true, false), 180);
                 setTimeout(() => tryAttachPendingRecord(null, true, true), 900);
                 setTimeout(() => ensureMissingPillsInDom(), 1600);
@@ -3166,7 +3386,7 @@
 
         if (eventTypes.GENERATION_ENDED) {
             eventSource.on(eventTypes.GENERATION_ENDED, () => {
-                runtime.inFlightMainGen = false;
+                runtime.awaitingMainFetch = false;
                 setTimeout(() => tryAttachPendingRecord(null, true, false), 350);
                 setTimeout(() => tryAttachPendingRecord(null, true, true), 1200);
                 setTimeout(() => ensureMissingPillsInDom(), 1800);
@@ -3182,7 +3402,7 @@
         if (eventTypes.CHAT_CHANGED) {
             eventSource.on(eventTypes.CHAT_CHANGED, () => {
                 runtime.pendingAttachRecord = null;
-                runtime.inFlightMainGen = false;
+                runtime.awaitingMainFetch = false;
                 setTimeout(() => {
                     ensureChatMutationObserver();
                     hydrateLastTurnFromHistory();

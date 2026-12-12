@@ -1,4 +1,17 @@
-/* 账单雷达 ST-CacheRadar v1.7.1 */
+/* 账单雷达 ST-CacheRadar v1.7.2 */
+
+.stcr-pill-wrap,
+.stcr-pill-wrap *,
+#stcr-floating-chip,
+#stcr-floating-chip *,
+#stcr-drawer .stcr-panel,
+#stcr-drawer .stcr-panel *,
+#stcr-adv-overlay,
+#stcr-adv-overlay *,
+#stcr-copy-overlay,
+#stcr-copy-overlay * {
+    text-shadow: none;
+}
 
 .stcr-pill-wrap {
     margin-top: 8px;
@@ -101,7 +114,7 @@
 #stcr-copy-overlay {
     position: fixed;
     inset: 0;
-    z-index: 9800;
+    z-index: 10100;
     display: none;
     align-items: center;
     justify-content: center;
@@ -372,8 +385,13 @@
 }
 
 /* Extension Drawer Dashboard */
+#stcr-drawer .stcr-panel,
 .stcr-panel {
-    padding: 6px 2px;
+    background: rgba(16, 20, 28, 0.96);
+    color: #e6eaf2;
+    border-radius: 12px;
+    padding: 10px 9px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
     font-size: 13px;
 }
 
@@ -712,7 +730,7 @@
 #stcr-adv-overlay {
     position: fixed;
     inset: 0;
-    z-index: 9500;
+    z-index: 10050;
     display: none;
     align-items: center;
     justify-content: center;
@@ -1625,4 +1643,90 @@ body[data-stcr-theme="amethyst"] .stcr-theme-btn.stcr-active {
     background: #a855f7;
     border-color: #c084fc;
     color: #ffffff !important;
+}
+body[data-stcr-theme="amethyst"] #stcr-drawer .stcr-btn:hover {
+    background: rgba(192, 132, 252, 0.18);
+}
+body[data-stcr-theme="amethyst"] #stcr-drawer .stcr-btn-primary:hover {
+    background: rgba(147, 51, 234, 0.48);
+}
+
+/* Specificity-safe state overrides across all themes + Hide-Money Mode pill */
+body[data-stcr-theme] #stcr-floating-chip.stcr-warm    { border-color: #10b981; }
+body[data-stcr-theme] #stcr-floating-chip.stcr-cooling { border-color: #f59e0b; }
+body[data-stcr-theme] #stcr-floating-chip.stcr-cold    { opacity: 0.78; border-style: dashed; }
+
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-panel { background: #fff6fa; }
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-panel { background: #f3fbf6; }
+body[data-stcr-theme="amethyst"] #stcr-drawer .stcr-panel { background: #1e132f; }
+
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-health-strip:hover {
+    background: #fff0f5;
+    border-color: #e11d59;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-health-strip:hover {
+    background: #eaf8f0;
+    border-color: #2d8a61;
+}
+body[data-stcr-theme="amethyst"] #stcr-drawer .stcr-health-strip:hover {
+    background: rgba(168, 85, 247, 0.14);
+    border-color: rgba(192, 132, 252, 0.55);
+}
+
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-balance-card.stcr-bal-low,
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-balance-card.stcr-bal-low {
+    background: #fffbeb;
+    border-color: #f59e0b;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-balance-card.stcr-bal-crit,
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-balance-card.stcr-bal-crit {
+    background: #fff1f2;
+    border-color: #f43f5e;
+}
+
+body[data-stcr-theme="sakura"] #stcr-drawer input[type="checkbox"] {
+    background-color: #fff5f8 !important;
+    border: 1.5px solid #e11d59 !important;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer input[type="checkbox"] {
+    background-color: #f2faf5 !important;
+    border: 1.5px solid #2d8a61 !important;
+}
+
+.stcr-zen-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    margin-bottom: 9px;
+    border-radius: 9px;
+    background: rgba(52, 211, 153, 0.08);
+    border: 1px dashed rgba(52, 211, 153, 0.35);
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+}
+.stcr-zen-bar.stcr-zen-on {
+    background: rgba(16, 185, 129, 0.18);
+    border-style: solid;
+    border-color: rgba(52, 211, 153, 0.6);
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-zen-bar {
+    background: #fff8fb;
+    border-color: #f48fb1;
+    color: #4a192c;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-zen-bar.stcr-zen-on {
+    background: #ffe4ee;
+    border-color: #e11d59;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-zen-bar {
+    background: #ffffff;
+    border-color: #74c69d;
+    color: #163324;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-zen-bar.stcr-zen-on {
+    background: #dcf5e7;
+    border-color: #1b8a5a;
 }
