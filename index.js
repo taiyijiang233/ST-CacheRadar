@@ -1,5 +1,5 @@
 /**
- * 账单雷达 ST-CacheRadar v1.7.0
+ * 账单雷达 ST-CacheRadar v1.7.1
  * Author: 太一
  *
  * Pure frontend SillyTavern extension (Gemini 4 specialized, multi-provider compatible):
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXT_KEY = 'ST_CacheRadar';
-    const VERSION = '1.7.0';
+    const VERSION = '1.7.1';
     const AUTHOR = '太一';
     const OK_LOCK_REGEX = /single (?:brief check|token)\s*\("OK"\)|immediately.*?"OK"|end native\/internal thinking immediately/i;
     const OK_LOCK_TEXT = '\n\n[Internal Thinking Limit]\n- End native/internal thinking IMMEDIATELY after a single brief check ("OK").\n- If the active preset specifies a visible thinking/scratchpad tag, put all planning there; otherwise begin the reply directly without lengthy hidden reasoning.';
@@ -88,8 +88,13 @@
         lastTurnModel: '',
         lastTurnTtlSec: 540,
         pendingAttachRecord: null,
+        inFlightMainGen: false,
+        mainGenReqType: 'normal',
         noUsageStreak: 0,
         timerId: null,
+        chatObserver: null,
+        chatObserverTarget: null,
+        observerDebounceId: null,
         debugLog: [], // privacy-safe ring buffer of recent 45 runtime events
     };
 
@@ -208,6 +213,130 @@
             .replace(/"/g, '&quot;');
     }
 
+    function execCommandCopy(text) {
+        let ta = null;
+        try {
+            ta = document.createElement('textarea');
+            ta.value = String(text ?? '');
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.top = '0';
+            ta.style.left = '-9999px';
+            ta.style.width = '2em';
+            ta.style.height = '2em';
+            ta.style.padding = '0';
+            ta.style.border = 'none';
+            ta.style.outline = 'none';
+            ta.style.boxShadow = 'none';
+            ta.style.background = 'transparent';
+            ta.style.opacity = '0';
+            ta.style.pointerEvents = 'none';
+            ta.style.zIndex = '-1';
+            document.body.appendChild(ta);
+            ta.focus({ preventScroll: true });
+            ta.select();
+            ta.setSelectionRange(0, ta.value.length);
+            const ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            return Boolean(ok);
+        } catch {
+            if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+            return false;
+        }
+    }
+
+    function showManualCopyModal(text, titleText = '📋 请长按或全选复制（当前非 HTTPS 环境限制自动剪贴板）') {
+        let overlay = document.getElementById('stcr-copy-overlay');
+        if (!overlay) {
+            overlay = document.createElement('div');
+            overlay.id = 'stcr-copy-overlay';
+            overlay.innerHTML = `
+                <div class="stcr-copy-modal" role="dialog" aria-label="手动复制内容">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                        <b id="stcr-copy-modal-title" style="font-size:13.5px;"></b>
+                        <button type="button" class="stcr-adv-close" id="stcr-copy-modal-close" title="关闭">×</button>
+                    </div>
+                    <textarea class="stcr-copy-ta" id="stcr-copy-modal-ta" readonly></textarea>
+                    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+                        <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-copy-modal-select" style="color:#fff;">📋 全选并尝试复制</button>
+                        <button type="button" class="stcr-btn" id="stcr-copy-modal-done" style="color:#e2e8f0;">关闭</button>
+                    </div>
+                </div>
+            `;
+            overlay.addEventListener('click', (e) => {
+                if (e.target === overlay) overlay.classList.remove('stcr-open');
+            });
+            overlay.querySelector('#stcr-copy-modal-close')?.addEventListener('click', () => overlay.classList.remove('stcr-open'));
+            overlay.querySelector('#stcr-copy-modal-done')?.addEventListener('click', () => overlay.classList.remove('stcr-open'));
+            overlay.querySelector('#stcr-copy-modal-select')?.addEventListener('click', () => {
+                const ta = overlay.querySelector('#stcr-copy-modal-ta');
+                if (!ta) return;
+                ta.focus();
+                ta.select();
+                ta.setSelectionRange(0, ta.value.length);
+                let ok = false;
+                try { ok = document.execCommand('copy'); } catch {}
+                if (ok && typeof toastr !== 'undefined') {
+                    toastr.success('已复制到剪贴板！', '账单雷达');
+                    overlay.classList.remove('stcr-open');
+                } else if (typeof toastr !== 'undefined') {
+                    toastr.info('已全选文本，请按 Ctrl+C 或长按菜单复制', '账单雷达');
+                }
+            });
+            document.body.appendChild(overlay);
+        }
+        const titleEl = overlay.querySelector('#stcr-copy-modal-title');
+        const taEl = overlay.querySelector('#stcr-copy-modal-ta');
+        if (titleEl) titleEl.textContent = titleText;
+        if (taEl) taEl.value = String(text ?? '');
+        overlay.classList.add('stcr-open');
+        setTimeout(() => {
+            if (taEl) {
+                taEl.focus();
+                taEl.select();
+                taEl.setSelectionRange(0, taEl.value.length);
+            }
+        }, 30);
+    }
+
+    async function copyTextReliable(text, okMsg = '已复制到剪贴板！') {
+        const str = String(text ?? '');
+        // On non-HTTPS / LAN HTTP, run execCommand synchronously FIRST before any await loses user gesture activation
+        if (!window.isSecureContext || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+            if (execCommandCopy(str)) {
+                if (typeof toastr !== 'undefined') toastr.success(okMsg, '账单雷达');
+                return 'execCommand';
+            }
+        }
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            try {
+                await navigator.clipboard.writeText(str);
+                if (typeof toastr !== 'undefined') toastr.success(okMsg, '账单雷达');
+                return 'clipboard';
+            } catch {}
+        }
+        if (execCommandCopy(str)) {
+            if (typeof toastr !== 'undefined') toastr.success(okMsg, '账单雷达');
+            return 'execCommand';
+        }
+        showManualCopyModal(str);
+        return 'modal';
+    }
+
+    function estimateTokensFromText(str) {
+        const s = String(str || '');
+        if (!s) return 0;
+        let cjk = 0;
+        for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i);
+            if ((c >= 0x4e00 && c <= 0x9fff) || (c >= 0x3000 && c <= 0x303f) || (c >= 0xff00 && c <= 0xffef)) {
+                cjk++;
+            }
+        }
+        const rest = Math.max(0, s.length - cjk);
+        return Math.max(1, Math.round(cjk * 0.78 + rest * 0.28));
+    }
+
     function fmtDuration(sec) {
         sec = Math.max(0, Math.round(sec));
         if (sec < 60) return `${sec}秒`;
@@ -301,13 +430,18 @@
             cacheRate *= found.over200kMult;
             outRate *= found.over200kMult;
         }
+        // Starting Jan 12, 2027, Google Gemini 4 API default minimum cache TTL is 5 minutes (300s)
+        let defaultTtlSec = found ? found.defaultTtlSec : 420;
+        if (isGemini4ThinkingModel(m) && Date.now() >= Date.UTC(2027, 0, 12)) {
+            defaultTtlSec = 300;
+        }
         return {
             inRate,
             cacheRate,
             outRate,
             mult,
             over200k,
-            defaultTtlSec: found ? found.defaultTtlSec : 420,
+            defaultTtlSec,
             label: found ? found.label : (m || 'Unknown'),
         };
     }
@@ -366,7 +500,14 @@
         const source = String(data?.chat_completion_source || getCtx()?.chatCompletionSettings?.chat_completion_source || '');
         const reqType = String(data?.type || 'normal').toLowerCase();
         const hasJsonSchema = Boolean(data?.json_schema || data?.response_format);
-        const isMainType = !hasJsonSchema && (reqType === 'normal' || reqType === 'swipe' || reqType === 'continue' || reqType === '');
+        const isMainType = !hasJsonSchema && (
+            reqType === 'normal' ||
+            reqType === 'swipe' ||
+            reqType === 'regenerate' ||
+            reqType === 'continue' ||
+            reqType === 'group_chat' ||
+            reqType === ''
+        );
 
         // Collect leading system messages (mirrors convertGooglePrompt when use_sysprompt=true)
         const sysParts = [];
@@ -410,6 +551,9 @@
 
         const { presetName, enabledMap } = snapshotActivePresetState();
         const chatKey = getCurrentChatKey();
+        const liveChat = getCtx()?.chat;
+        const chatLenAtStart = Array.isArray(liveChat) ? liveChat.length : 0;
+        const lastIsUserAtStart = Boolean(chatLenAtStart > 0 && liveChat[chatLenAtStart - 1]?.is_user);
 
         return {
             ts: Date.now(),
@@ -431,7 +575,10 @@
             chatMsgCount,
             totalMsgCount: messages.length,
             lastMsgHash: computeLastMsgHash(messages),
+            stream: Boolean(data?.stream),
             okLockMode: 'off',
+            chatLenAtStart,
+            lastIsUserAtStart,
         };
     }
 
@@ -738,6 +885,8 @@
             acc.reasoningIncludedInOutput = false;
             if (typeof u.promptTokenCount === 'number') acc.promptTokens = u.promptTokenCount;
             if (typeof u.cachedContentTokenCount === 'number') acc.cachedTokens = u.cachedContentTokenCount;
+            const cacheWrite = u.cacheWriteTokenCount ?? u.cachedContentWriteTokenCount ?? u.cacheCreationInputTokens ?? null;
+            if (typeof cacheWrite === 'number') acc.cacheCreateTokens = cacheWrite;
             if (typeof u.thoughtsTokenCount === 'number') acc.thoughtsTokens = u.thoughtsTokenCount;
             if (typeof u.candidatesTokenCount === 'number') acc.outputTokens = u.candidatesTokenCount;
             if (obj.modelVersion) acc.model = obj.modelVersion;
@@ -793,109 +942,239 @@
         }
     }
 
-    function hasVisibleTextChunk(obj) {
-        if (!obj || typeof obj !== 'object') return false;
-        const parts = obj.candidates?.[0]?.content?.parts;
-        if (Array.isArray(parts) && parts.some(p => p && !p.thought && typeof p.text === 'string' && p.text.length > 0)) {
-            return true;
+    function inspectStreamChunk(obj, acc, streamMeta, t0) {
+        if (!obj || typeof obj !== 'object') return;
+        // 1. Gemini candidates & promptFeedback
+        const cand = obj.candidates?.[0];
+        const parts = cand?.content?.parts;
+        if (Array.isArray(parts)) {
+            for (const p of parts) {
+                if (!p || typeof p.text !== 'string') continue;
+                if (p.thought) {
+                    streamMeta.thoughtText += p.text;
+                } else if (p.text.length > 0) {
+                    streamMeta.visibleText += p.text;
+                }
+            }
         }
-        if (typeof obj.choices?.[0]?.delta?.content === 'string' && obj.choices[0].delta.content.length > 0) {
-            return true;
+        if (cand?.finishReason && cand.finishReason !== 'FINISH_REASON_UNSPECIFIED') {
+            streamMeta.finishReason = String(cand.finishReason);
         }
-        if (obj.type === 'content_block_delta' && obj.delta?.type === 'text_delta' && obj.delta?.text) {
-            return true;
+        if (obj.promptFeedback?.blockReason) {
+            streamMeta.blockReason = String(obj.promptFeedback.blockReason);
         }
-        return false;
+
+        // 2. OpenAI / DeepSeek / OpenRouter delta
+        const choice = obj.choices?.[0];
+        if (choice) {
+            const d = choice.delta || choice.message;
+            if (typeof d?.content === 'string' && d.content.length > 0) {
+                streamMeta.visibleText += d.content;
+            }
+            const rDelta = d?.reasoning_content ?? d?.reasoning ?? '';
+            if (typeof rDelta === 'string' && rDelta.length > 0) {
+                streamMeta.thoughtText += rDelta;
+            }
+            if (choice.finish_reason) {
+                streamMeta.finishReason = String(choice.finish_reason);
+            }
+        }
+
+        // 3. Anthropic Claude delta
+        if (obj.type === 'content_block_delta') {
+            if (obj.delta?.type === 'text_delta' && typeof obj.delta.text === 'string') {
+                streamMeta.visibleText += obj.delta.text;
+            } else if (obj.delta?.type === 'thinking_delta' && typeof obj.delta.thinking === 'string') {
+                streamMeta.thoughtText += obj.delta.thinking;
+            }
+        }
+        if (obj.type === 'message_delta' && obj.delta?.stop_reason) {
+            streamMeta.finishReason = String(obj.delta.stop_reason);
+        }
+
+        if (!acc.ttftMs && streamMeta.visibleText.length > 0) {
+            acc.ttftMs = Math.round(performance.now() - t0);
+        }
+        extractUsageFromObj(obj, acc);
+    }
+
+    function classifyTruncation(streamMeta, wasAborted, streamErrored, isEstimated) {
+        const fr = String(streamMeta.finishReason || '').toUpperCase();
+        const br = String(streamMeta.blockReason || '').toUpperCase();
+        const estSuffix = isEstimated ? '(估算)' : '';
+
+        if (br || /^(SAFETY|PROHIBITED_CONTENT|BLOCKLIST|SPII|IMAGE_SAFETY|RECITATION|CONTENT_FILTER)$/.test(fr)) {
+            const code = br || fr;
+            return {
+                type: 'blocked',
+                tag: `🛡️拦截仍计费${estSuffix}`,
+                note: `本楼触发接口拦截/截断（${code}），已消耗的输入与思考 Token 仍正常计费${isEstimated ? '（未回传末帧 usage，按字数估算）' : ''}。`,
+            };
+        }
+        if (/^(MAX_TOKENS|LENGTH)$/.test(fr)) {
+            return {
+                type: 'max_tokens',
+                tag: `✂️截断计费${estSuffix}`,
+                note: `本楼因达到最大回复长度（${fr}）被截断，已产生部分仍正常计费${isEstimated ? '（未回传末帧 usage，按字数估算）' : ''}。`,
+            };
+        }
+        if (wasAborted) {
+            return {
+                type: 'aborted',
+                tag: `⏹️停止计费${estSuffix}`,
+                note: `本楼已手动停止生成，已发送输入与已生成片段仍产生费用${isEstimated ? '（接口中断未回传 usage，按实际已收字数估算）' : ''}。`,
+            };
+        }
+        if (streamErrored || (fr && !/^(STOP|END_TURN|STOP_SEQUENCE)$/.test(fr))) {
+            return {
+                type: 'stream_cut',
+                tag: `⚡中断计费${estSuffix}`,
+                note: `本楼响应中途截断/异常结束${fr ? `（${fr}）` : ''}，已跑出的 Token 仍计费${isEstimated ? '（未收到末帧 usage，按已收字数估算）' : ''}。`,
+            };
+        }
+        return null;
     }
 
     async function consumeClonedResponse(clonedRes, reqSnap, startedAt, abortSignal) {
         let reader = null;
+        let wasAborted = Boolean(abortSignal?.aborted);
+        let streamErrored = false;
         const onAbort = () => {
+            wasAborted = true;
             try { reader?.cancel(); } catch {}
         };
-        if (abortSignal) {
-            if (abortSignal.aborted) return;
+        if (abortSignal && !abortSignal.aborted) {
             abortSignal.addEventListener('abort', onAbort, { once: true });
         }
 
-        try {
-            const t0 = typeof startedAt === 'number' ? startedAt : performance.now();
-            const contentType = String(clonedRes.headers.get('content-type') || '').toLowerCase();
-            const acc = {
-                provider: '',
-                model: reqSnap?.model || '',
-                promptTokens: 0,
-                cachedTokens: 0,
-                cacheCreateTokens: 0,
-                thoughtsTokens: 0,
-                outputTokens: 0,
-                reasoningIncludedInOutput: false,
-                ttftMs: 0,
-                totalMs: 0,
-            };
-            let firstAnyChunkMs = 0;
+        const t0 = typeof startedAt === 'number' ? startedAt : performance.now();
+        const contentType = String(clonedRes.headers.get('content-type') || '').toLowerCase();
+        const acc = {
+            provider: '',
+            model: reqSnap?.model || '',
+            promptTokens: 0,
+            cachedTokens: 0,
+            cacheCreateTokens: 0,
+            thoughtsTokens: 0,
+            outputTokens: 0,
+            reasoningIncludedInOutput: false,
+            ttftMs: 0,
+            totalMs: 0,
+            isEstimated: false,
+            truncInfo: null,
+        };
+        const streamMeta = {
+            visibleText: '',
+            thoughtText: '',
+            finishReason: '',
+            blockReason: '',
+        };
+        let firstAnyChunkMs = 0;
+        let buf = '';
 
+        const parseSseLine = (rawLine) => {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) return;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') return;
+            try {
+                const parsed = JSON.parse(payload);
+                inspectStreamChunk(parsed, acc, streamMeta, t0);
+            } catch {}
+        };
+
+        try {
             if (contentType.includes('text/event-stream') && clonedRes.body) {
                 reader = clonedRes.body.getReader();
                 const decoder = new TextDecoder('utf-8');
-                let buf = '';
-                while (true) {
-                    const { value, done } = await reader.read();
-                    if (done) break;
-                    if (!firstAnyChunkMs) firstAnyChunkMs = Math.round(performance.now() - t0);
-                    buf += decoder.decode(value, { stream: true });
-                    const lines = buf.split('\n');
-                    buf = lines.pop() || '';
-                    for (const rawLine of lines) {
-                        const line = rawLine.trim();
-                        if (!line.startsWith('data:')) continue;
-                        const payload = line.slice(5).trim();
-                        if (!payload || payload === '[DONE]') continue;
-                        const needTextCheck = !acc.ttftMs;
-                        const hasUsageHint =
-                            payload.includes('usageMetadata') ||
-                            payload.includes('"usage"') ||
-                            payload.includes('message_start') ||
-                            payload.includes('message_delta');
-                        if (!needTextCheck && !hasUsageHint) continue;
-                        try {
-                            const parsed = JSON.parse(payload);
-                            if (needTextCheck && hasVisibleTextChunk(parsed)) {
-                                acc.ttftMs = Math.round(performance.now() - t0);
-                            }
-                            if (hasUsageHint) {
-                                extractUsageFromObj(parsed, acc);
-                            }
-                        } catch {}
+                try {
+                    while (true) {
+                        const { value, done } = await reader.read();
+                        if (done) {
+                            buf += decoder.decode();
+                            break;
+                        }
+                        if (!firstAnyChunkMs) firstAnyChunkMs = Math.round(performance.now() - t0);
+                        buf += decoder.decode(value, { stream: true });
+                        const lines = buf.split('\n');
+                        buf = lines.pop() || '';
+                        for (const rawLine of lines) {
+                            parseSseLine(rawLine);
+                        }
                     }
+                } catch (readErr) {
+                    if (abortSignal?.aborted || readErr?.name === 'AbortError') {
+                        wasAborted = true;
+                    } else {
+                        streamErrored = true;
+                    }
+                    pushDebugLog('stream_cut', `aborted=${wasAborted} err=${readErr?.message || String(readErr)}`);
+                }
+                // Always flush any trailing unterminated SSE line (common when truncated or cut off!)
+                if (buf.trim()) {
+                    for (const remLine of buf.split('\n')) {
+                        parseSseLine(remLine);
+                    }
+                    buf = '';
                 }
                 acc.totalMs = Math.round(performance.now() - t0);
                 if (!acc.ttftMs) acc.ttftMs = firstAnyChunkMs || acc.totalMs;
             } else {
-                const txt = await clonedRes.text();
-                acc.totalMs = Math.round(performance.now() - t0);
-                acc.ttftMs = acc.totalMs;
-                let parsedDirect = false;
                 try {
-                    extractUsageFromObj(JSON.parse(txt), acc);
-                    parsedDirect = true;
-                } catch {}
-                if (!parsedDirect && txt.includes('data:')) {
-                    for (const rawLine of txt.split('\n')) {
-                        const line = rawLine.trim();
-                        if (!line.startsWith('data:')) continue;
-                        const payload = line.slice(5).trim();
-                        if (!payload || payload === '[DONE]') continue;
-                        try {
-                            extractUsageFromObj(JSON.parse(payload), acc);
-                        } catch {}
+                    const txt = await clonedRes.text();
+                    acc.totalMs = Math.round(performance.now() - t0);
+                    acc.ttftMs = acc.totalMs;
+                    let parsedDirect = false;
+                    try {
+                        inspectStreamChunk(JSON.parse(txt), acc, streamMeta, t0);
+                        parsedDirect = true;
+                    } catch {}
+                    if (!parsedDirect && txt.includes('data:')) {
+                        for (const rawLine of txt.split('\n')) {
+                            parseSseLine(rawLine);
+                        }
                     }
+                } catch (txtErr) {
+                    if (abortSignal?.aborted || txtErr?.name === 'AbortError') wasAborted = true;
+                    else streamErrored = true;
                 }
             }
 
+            // Fill partial output/thoughts if server sent early promptTokens (e.g. Gemini early chunk) but cut off before final output count
+            if (acc.promptTokens > 0) {
+                if (acc.outputTokens <= 0 && streamMeta.visibleText.length > 0) {
+                    acc.outputTokens = estimateTokensFromText(streamMeta.visibleText);
+                    acc.isEstimated = true;
+                }
+                if (acc.thoughtsTokens <= 0 && streamMeta.thoughtText.length > 0) {
+                    acc.thoughtsTokens = estimateTokensFromText(streamMeta.thoughtText);
+                    acc.isEstimated = true;
+                }
+            } else if (
+                acc.outputTokens <= 0 &&
+                (streamMeta.visibleText.length > 0 ||
+                 streamMeta.thoughtText.length > 0 ||
+                 streamMeta.finishReason ||
+                 streamMeta.blockReason ||
+                 (wasAborted && firstAnyChunkMs > 0))
+            ) {
+                // Relay/stream cut off before sending any usage frame, yet tokens were demonstrably consumed!
+                const estSys = reqSnap?.sysText
+                    ? estimateTokensFromText(reqSnap.sysText)
+                    : Math.round((reqSnap?.sysLen || 0) * 0.72);
+                const estChat = Math.round((reqSnap?.chatBodyChars || 0) * 0.72);
+                acc.promptTokens = Math.max(1, estSys + estChat);
+                acc.outputTokens = estimateTokensFromText(streamMeta.visibleText);
+                acc.thoughtsTokens = estimateTokensFromText(streamMeta.thoughtText);
+                acc.isEstimated = true;
+                pushDebugLog('usage_estimated', `in~=${acc.promptTokens} out~=${acc.outputTokens} think~=${acc.thoughtsTokens} fr=${streamMeta.finishReason || '-'}`);
+            }
+
+            acc.truncInfo = classifyTruncation(streamMeta, wasAborted, streamErrored, acc.isEstimated);
+
             if (acc.promptTokens <= 0 && acc.outputTokens <= 0) {
                 pushDebugLog('usage_missing', `ct=${contentType || 'none'} main=${Boolean(reqSnap?.isMainType)} model=${acc.model || '?'} (响应未含usage字段)`);
-                if (reqSnap?.isMainType) {
+                if (reqSnap?.isMainType && !wasAborted) {
                     runtime.noUsageStreak += 1;
                     updateDashboardUI();
                 }
@@ -903,7 +1182,7 @@
             }
 
             runtime.noUsageStreak = 0;
-            pushDebugLog('usage_ok', `provider=${acc.provider || '?'} model=${acc.model || '?'} in=${acc.promptTokens} cached=${acc.cachedTokens} out=${acc.outputTokens} think=${acc.thoughtsTokens} main=${Boolean(reqSnap?.isMainType)}`);
+            pushDebugLog('usage_ok', `provider=${acc.provider || '?'} model=${acc.model || '?'} in=${acc.promptTokens} cached=${acc.cachedTokens} out=${acc.outputTokens} think=${acc.thoughtsTokens} est=${acc.isEstimated} trunc=${acc.truncInfo?.type || 'no'} main=${Boolean(reqSnap?.isMainType)}`);
             finalizeUsageRecord(acc, reqSnap);
         } catch (err) {
             pushDebugLog('stream_err', err?.message || String(err));
@@ -946,6 +1225,8 @@
             okLockMode: rec.okLockMode,
             ttftMs: rec.ttftMs || 0,
             totalMs: rec.totalMs || 0,
+            isEstimated: Boolean(rec.isEstimated),
+            truncInfo: rec.truncInfo || null,
             isMainChatCall: Boolean(rec.isMainChatCall),
             diagMeta: rec.diagMeta,
             diag: {
@@ -1063,8 +1344,13 @@
                 currChatMsgCount: snap.chatMsgCount || 0,
             },
             okLockMode: snap.okLockMode || 'off',
+            reqType: snap.reqType || 'normal',
+            chatLenAtStart: snap.chatLenAtStart || 0,
+            lastIsUserAtStart: Boolean(snap.lastIsUserAtStart),
             ttftMs: acc.ttftMs || 0,
             totalMs: acc.totalMs || 0,
+            isEstimated: Boolean(acc.isEstimated),
+            truncInfo: acc.truncInfo || null,
             isMainChatCall,
             diag,
         };
@@ -1123,8 +1409,11 @@
         runtime.lastRecord = record;
         if (isMainChatCall) {
             runtime.pendingAttachRecord = record;
-            // Wait for CHARACTER_MESSAGE_RENDERED; fallback timer only runs if rendered event already fired
-            setTimeout(() => tryAttachPendingRecord(null, true), 650);
+            // Multi-stage retries ensure first cold-start message or slow post-render scripts never miss attachment
+            setTimeout(() => tryAttachPendingRecord(null, true, false), 220);
+            setTimeout(() => tryAttachPendingRecord(null, true, false), 700);
+            setTimeout(() => tryAttachPendingRecord(null, true, false), 1600);
+            setTimeout(() => tryAttachPendingRecord(null, true, Boolean(record.truncInfo)), 2800);
         }
 
         updateDashboardUI();
@@ -1135,20 +1424,51 @@
         }
     }
 
-    function tryAttachPendingRecord(explicitMesId = null, isFallback = false) {
+    function tryAttachPendingRecord(explicitMesId = null, isFallback = false, allowUserBubbleOnTrunc = false) {
         const record = runtime.pendingAttachRecord;
         if (!record) return;
         const ctx = getCtx();
         const chat = ctx?.chat;
         if (!Array.isArray(chat) || !chat.length) return;
 
-        let idx = typeof explicitMesId === 'number' ? explicitMesId : chat.length - 1;
-        while (idx >= 0 && chat[idx]?.is_user) idx--;
-        if (idx < 0 || !chat[idx]) return;
+        let idx = -1;
+        if (typeof explicitMesId === 'number' && chat[explicitMesId] && !chat[explicitMesId].is_user) {
+            idx = explicitMesId;
+        } else {
+            const tailIdx = chat.length - 1;
+            const tailMsg = chat[tailIdx];
+            if (!tailMsg) return;
 
-        // Avoid overwriting an older turn's pill if fallback fired before the new AI bubble exists
-        const existingTs = chat[idx]?.extra?.cacheRadar?.ts || 0;
-        if (isFallback && existingTs && (record.ts - existingTs) > 2000 && idx < chat.length - 1) {
+            if (!tailMsg.is_user) {
+                // Tail message IS an AI message! Guard against prematurely overwriting an older pre-request AI bubble
+                if (
+                    isFallback &&
+                    record.lastIsUserAtStart &&
+                    record.chatLenAtStart > 0 &&
+                    chat.length < record.chatLenAtStart
+                ) {
+                    return;
+                }
+                const existingTs = tailMsg?.extra?.cacheRadar?.ts || 0;
+                if (isFallback && existingTs && (record.ts - existingTs) > 2000 && record.reqType !== 'swipe') {
+                    return;
+                }
+                idx = tailIdx;
+            } else {
+                // Tail message is STILL the user's message (AI bubble hasn't been pushed yet, OR request was blocked/aborted with 0 output!)
+                // CRITICAL FIX for Bug #5: NEVER walk backwards past the user's message onto chat[0] (greeting) or the previous AI turn!
+                if (!allowUserBubbleOnTrunc || !record.truncInfo) {
+                    return;
+                }
+                // Request was truncated/blocked/aborted and SillyTavern created no AI bubble: attach right below this user bubble so billing is visible!
+                idx = tailIdx;
+            }
+        }
+
+        if (idx < 0 || !chat[idx]) return;
+        // Also ensure DOM element actually exists before clearing pendingAttachRecord during early fallback
+        const domExists = Boolean(document.querySelector(`.mes[mesid="${idx}"] .mes_text`));
+        if (isFallback && !domExists && (Date.now() - record.ts) < 2500) {
             return;
         }
 
@@ -1165,7 +1485,7 @@
         }
 
         runtime.pendingAttachRecord = null;
-        pushDebugLog('attach_pill', `floor=#${idx} hit=${record.hitPct}% code=${record.diag?.code || '-'} fallback=${isFallback}`);
+        pushDebugLog('attach_pill', `floor=#${idx} isUser=${Boolean(chat[idx].is_user)} hit=${record.hitPct}% code=${record.diag?.code || '-'} trunc=${record.truncInfo?.type || 'no'} fallback=${isFallback}`);
         renderPillForMessage(idx, record);
         try {
             if (typeof ctx.saveChat === 'function') {
@@ -1268,12 +1588,15 @@
         const liveSavedRmb = liveSavedUsd * rate;
         const liveFullRmb = liveFullUsd * rate;
 
-        const levelCls = `stcr-${rec.diag?.level || 'mid'}`;
+        const levelCls = `stcr-${rec.truncInfo ? 'bad' : (rec.diag?.level || 'mid')}`;
         const hitText = rec.cachedTokens > 0
             ? `缓存 <b>${rec.hitPct.toFixed(0)}%</b>`
             : `缓存 <b>0%</b>`;
         const saveHtml = liveSavedRmb >= 0.01
             ? `<span class="stcr-save">省¥${liveSavedRmb.toFixed(2)}</span>`
+            : '';
+        const truncTagHtml = rec.truncInfo?.tag
+            ? `<span class="stcr-short-tag stcr-tag-trunc">${escapeHtml(rec.truncInfo.tag)}</span>`
             : '';
         const shortTagHtml = rec.diag?.shortTag
             ? `<span class="stcr-short-tag ${rec.diag.level === 'mid' ? 'stcr-tag-mid' : ''}">${escapeHtml(rec.diag.shortTag)}</span>`
@@ -1287,9 +1610,10 @@
         const origPriceHtml = (liveFullRmb > liveRmb + 0.05)
             ? `<span class="stcr-orig-price">¥${liveFullRmb.toFixed(2)}</span>`
             : '';
+        const approxPrefix = rec.isEstimated ? '≈' : '';
         const pillPriceText = settings.showUsd
-            ? `¥${liveRmb.toFixed(2)} <span style="opacity:0.68;font-weight:500;font-size:11px;">($${liveUsd.toFixed(2)})</span>`
-            : `¥${liveRmb.toFixed(2)}`;
+            ? `${approxPrefix}¥${liveRmb.toFixed(2)} <span style="opacity:0.75;font-weight:500;font-size:11px;">(${approxPrefix}$${liveUsd.toFixed(2)})</span>`
+            : `${approxPrefix}¥${liveRmb.toFixed(2)}`;
         const timingPillHtml = rec.totalMs > 0
             ? `<span class="stcr-sep">·</span><span style="opacity:0.72;font-size:11px;" title="首字 ${fmtSec(rec.ttftMs)} / 完整 ${fmtSec(rec.totalMs)}">${lockIcon}${fmtSec(rec.totalMs)}</span>`
             : (lockIcon ? `<span class="stcr-sep">·</span><span style="opacity:0.72;font-size:11px;">${lockIcon}</span>` : '');
@@ -1342,12 +1666,14 @@
                 ${saveHtml}
                 <span class="stcr-sep">·</span>
                 <span>${hitText}</span>
+                ${truncTagHtml}
                 ${shortTagHtml}
                 ${thoughtHtml}
                 ${overHtml}
                 ${timingPillHtml}
             </div>
             <div class="stcr-detail">
+                ${rec.truncInfo?.note ? `<div class="stcr-reason-box" style="margin-top:0;margin-bottom:8px;"><b>⚠️ 截断/中断计费提醒：</b>${escapeHtml(rec.truncInfo.note)}</div>` : ''}
                 <div class="stcr-reason-box ${reasonOk ? 'stcr-reason-ok' : ''}" style="margin-top:0;margin-bottom:8px;">
                     <b>${reasonOk ? '✅ ' : '🔍 '}</b>${escapeHtml(rec.diag?.reason || '暂无')}
                     ${fixTipHtml}
@@ -1416,12 +1742,9 @@
                 e.stopPropagation();
                 const s = getSettings();
                 const promptText = buildAgentDebugPrompt(rec, s);
-                try {
-                    await navigator.clipboard.writeText(promptText);
+                const mode = await copyTextReliable(promptText, '已复制 AI 排障诊断包！');
+                if (mode !== 'modal') {
                     copyDiagBtn.textContent = s.includeDebugSnippet ? '✅ 已复制（含片段）' : '✅ 已复制（已脱敏）';
-                    if (typeof toastr !== 'undefined') toastr.success('已复制 AI 排障诊断包！', '账单雷达');
-                } catch {
-                    if (typeof toastr !== 'undefined') toastr.info(promptText, '账单雷达');
                 }
             });
         }
@@ -1578,14 +1901,14 @@
         }
 
         score = Math.max(0, Math.min(100, score));
-        const badgeColor = score >= 85 ? '#34d399' : score >= 60 ? '#fbbf24' : '#f87171';
+        const badgeCls = score >= 85 ? 'stcr-score-good' : score >= 60 ? 'stcr-score-mid' : 'stcr-score-bad';
         const html = `
             <div style="margin-bottom:6px;">
                 <b>📋 预设体检：「${escapeHtml(presetName)}」</b>
-                <span style="float:right;font-weight:700;color:${badgeColor};">${score} / 100 分</span>
+                <span class="${badgeCls}" style="float:right;font-weight:800;">${score} / 100 分</span>
             </div>
             <div>${findings.map(f => `<div style="margin:3px 0;">${f}</div>`).join('')}</div>
-            <div style="margin-top:6px;opacity:0.65;font-size:11px;">纯只读体检，不修改任何预设文件</div>
+            <div style="margin-top:6px;opacity:0.72;font-size:11px;">纯只读体检，不修改任何预设文件</div>
         `;
         return { score, html };
     }
@@ -1887,19 +2210,19 @@
                 const optTime = opt.totalMs ? `<div style="font-size:11px;opacity:0.85;">⏱ 首字 ${fmtSec(opt.ttftMs)} / 共 ${fmtSec(opt.totalMs)}</div>` : '';
                 elCompare.style.display = 'block';
                 elCompare.innerHTML = `
-                    <div><b>📊 优化前后实测对比</b> <span style="color:#34d399;font-weight:700;">单楼直降 ${dropPct}%</span></div>
+                    <div><b>📊 优化前后实测对比</b> <span class="stcr-accent-good" style="font-weight:700;">单楼直降 ${dropPct}%</span></div>
                     <div class="stcr-compare-grid">
                         <div class="stcr-compare-col">
-                            <div style="opacity:0.65;font-size:11px;">优化前（基线楼）</div>
+                            <div style="opacity:0.72;font-size:11px;">优化前（基线楼）</div>
                             <div><b>${fmtRmbUsd(baseUsd, settings, 2)}</b> / 楼</div>
-                            <div style="font-size:11px;opacity:0.8;">缓存 ${base.hitPct}% · 思考 ${base.thoughtsTokens}</div>
+                            <div style="font-size:11px;opacity:0.82;">缓存 ${base.hitPct}% · 思考 ${base.thoughtsTokens}</div>
                             ${baseTime}
                         </div>
                         <div class="stcr-compare-arrow">→</div>
                         <div class="stcr-compare-col">
-                            <div style="color:#34d399;font-size:11px;">优化后（命中楼）</div>
-                            <div style="color:#34d399;"><b>${fmtRmbUsd(optUsd, settings, 2)}</b> / 楼</div>
-                            <div style="font-size:11px;opacity:0.85;">缓存 ${opt.hitPct}% · 思考 ${opt.thoughtsTokens}</div>
+                            <div class="stcr-accent-good" style="font-size:11px;font-weight:700;">优化后（命中楼）</div>
+                            <div class="stcr-accent-good"><b>${fmtRmbUsd(optUsd, settings, 2)}</b> / 楼</div>
+                            <div style="font-size:11px;opacity:0.86;">缓存 ${opt.hitPct}% · 思考 ${opt.thoughtsTokens}</div>
                             ${optTime}
                         </div>
                     </div>
@@ -1913,8 +2236,8 @@
                     const dropPct = Math.round((lastSavedUsd / fullUsd) * 100);
                     elCompare.style.display = 'block';
                     elCompare.innerHTML = `
-                        <div><b>📊 本楼省钱对比</b> <span style="color:#34d399;font-weight:700;">立省 ${dropPct}% (${fmtRmbUsd(lastSavedUsd, settings, 2)})</span></div>
-                        <div style="margin-top:3px;opacity:0.85;">无缓存原价 ${fmtRmbUsd(fullUsd, settings, 2)} → 实付 <b>${fmtRmbUsd(lastUsd, settings, 2)}</b>（缓存 ${last.hitPct}% · 思考 ${last.thoughtsTokens} tok）</div>
+                        <div><b>📊 本楼省钱对比</b> <span class="stcr-accent-good" style="font-weight:700;">立省 ${dropPct}% (${fmtRmbUsd(lastSavedUsd, settings, 2)})</span></div>
+                        <div style="margin-top:3px;opacity:0.88;">无缓存原价 ${fmtRmbUsd(fullUsd, settings, 2)} → 实付 <b>${fmtRmbUsd(lastUsd, settings, 2)}</b>（缓存 ${last.hitPct}% · 思考 ${last.thoughtsTokens} tok）</div>
                     `;
                 } else {
                     elCompare.style.display = 'none';
@@ -1932,14 +2255,9 @@
                     ${buildCostBreakdownHtml(last, settings)}
                     ${showDiagBtn ? `<div class="stcr-cta-row"><button type="button" class="stcr-inline-cta stcr-cta-blue" id="stcr-btn-copy-last-diag">🤖 复制本楼 AI 排障诊断包</button></div>` : ''}
                 `;
-                document.getElementById('stcr-btn-copy-last-diag')?.addEventListener('click', async () => {
+                document.getElementById('stcr-btn-copy-last-diag')?.addEventListener('click', () => {
                     const txt = buildAgentDebugPrompt(last, getSettings());
-                    try {
-                        await navigator.clipboard.writeText(txt);
-                        if (typeof toastr !== 'undefined') toastr.success('已复制本楼 AI 排障诊断包！', '账单雷达');
-                    } catch {
-                        if (typeof toastr !== 'undefined') toastr.info(txt, '账单雷达');
-                    }
+                    copyTextReliable(txt, '已复制本楼 AI 排障诊断包！');
                 });
             } else {
                 elLastDiag.innerHTML = `<div style="opacity:0.78;">🔍 尚未收到新账单：历史旧回复不含 API 账单数据，<b>发送下一条新消息后</b>，每条 AI 回复正文下方会自动显示「账单胶囊」（下方开关可随时显示/隐藏）。</div>`;
@@ -2575,12 +2893,7 @@
                 `累计缓存已省：${fmtRmbUsd(s.stats.totalSavedUsd, s, 2)}（有效命中 ${s.stats.totalHitTurns}/${s.stats.totalTurns} 楼）`,
                 last ? `最近一楼：${last.model} ｜ 缓存 ${last.hitPct}% (省 ${fmtRmbUsd(last.savedUsd || 0, s, 2)}) ｜ 隐藏思考 ${last.thoughtsTokens} tok${last.totalMs ? ` ｜ 首字 ${fmtSec(last.ttftMs)} / 共 ${fmtSec(last.totalMs)}` : ''} ｜ 本楼 ${fmtRmbUsd(getTurnUsd(last, s), s, 3)}` : '',
             ].filter(Boolean).join('\n');
-            try {
-                await navigator.clipboard.writeText(summary);
-                if (typeof toastr !== 'undefined') toastr.success('已复制战报到剪贴板！', '账单雷达');
-            } catch {
-                if (typeof toastr !== 'undefined') toastr.info(summary, '账单雷达');
-            }
+            copyTextReliable(summary, '已复制省钱战报到剪贴板！');
         });
         document.getElementById('stcr-btn-logs')?.addEventListener('click', () => {
             const box = document.getElementById('stcr-log-box');
@@ -2592,14 +2905,9 @@
             refreshDebugLogView();
             if (typeof toastr !== 'undefined') toastr.info('已刷新排障日志', '账单雷达');
         });
-        document.getElementById('stcr-btn-copy-logs')?.addEventListener('click', async () => {
+        document.getElementById('stcr-btn-copy-logs')?.addEventListener('click', () => {
             const txt = buildExportableDebugLog();
-            try {
-                await navigator.clipboard.writeText(txt);
-                if (typeof toastr !== 'undefined') toastr.success('已复制脱敏排障日志！可直接发给作者或 AI 排查', '账单雷达');
-            } catch {
-                if (typeof toastr !== 'undefined') toastr.info(txt, '账单雷达');
-            }
+            copyTextReliable(txt, '已复制脱敏排障日志！可直接发给作者或 AI 排查');
         });
         document.getElementById('stcr-btn-reset')?.addEventListener('click', () => {
             const s = getSettings();
@@ -2615,10 +2923,17 @@
         updateDashboardUI();
     }
 
+    function modelsRoughlyMatch(a, b) {
+        if (!a || !b) return true;
+        const x = String(a).toLowerCase();
+        const y = String(b).toLowerCase();
+        return x === y || x.includes(y) || y.includes(x);
+    }
+
     function takeMatchingSnapshot(init) {
         const now = Date.now();
-        // Prune stale snapshots (> 20s)
-        runtime.pendingSnapshots = runtime.pendingSnapshots.filter(s => (now - s.ts) < 20000);
+        // Prune stale snapshots (> 90s so cold-start EJS/WorldInfo/Prompt-Template compilation never expires prematurely)
+        runtime.pendingSnapshots = runtime.pendingSnapshots.filter(s => (now - s.ts) < 90000);
 
         let parsedBody = null;
         if (init && typeof init.body === 'string') {
@@ -2633,7 +2948,7 @@
             const hasSchema = Boolean(parsedBody.json_schema || parsedBody.response_format);
 
             let idx = runtime.pendingSnapshots.findIndex(s =>
-                (!bModel || !s.model || s.model === bModel) &&
+                modelsRoughlyMatch(s.model, bModel) &&
                 s.totalMsgCount === bCount &&
                 (!bLastHash || s.lastMsgHash === bLastHash)
             );
@@ -2642,12 +2957,13 @@
                 return runtime.pendingSnapshots.splice(idx, 1)[0];
             }
 
-            // Fallback: another extension (e.g. ST-Prompt-Template / JS-Slash-Runner) mutated messages after our event listener!
+            // Fallback 1: another extension (e.g. ST-Prompt-Template / JS-Slash-Runner) mutated messages or took >5s on first cold turn!
             if (!hasSchema) {
+                const mainCount = runtime.pendingSnapshots.filter(x => x.isMainType).length;
                 const recentIdx = runtime.pendingSnapshots.findIndex(s =>
                     s.isMainType &&
-                    (now - s.ts) < 5000 &&
-                    (!bModel || !s.model || s.model === bModel)
+                    (now - s.ts) < 60000 &&
+                    (modelsRoughlyMatch(s.model, bModel) || mainCount === 1)
                 );
                 if (recentIdx >= 0) {
                     const baseSnap = runtime.pendingSnapshots.splice(recentIdx, 1)[0];
@@ -2661,11 +2977,24 @@
                     finalSnap.okLockMode = baseSnap.okLockMode || 'off';
                     finalSnap.presetName = baseSnap.presetName || finalSnap.presetName;
                     finalSnap.enabledMap = baseSnap.enabledMap || finalSnap.enabledMap;
+                    finalSnap.chatLenAtStart = baseSnap.chatLenAtStart;
+                    finalSnap.lastIsUserAtStart = baseSnap.lastIsUserAtStart;
                     return finalSnap;
+                }
+
+                // Fallback 2: First-entry generation where GENERATION_STARTED fired or body clearly represents main chat (not a quiet/json_schema side call)
+                const bodyType = String(parsedBody.type || '').toLowerCase();
+                if (runtime.inFlightMainGen && bodyType !== 'quiet' && bodyType !== 'impersonate') {
+                    pushDebugLog('fetch_match', `mode=reconstructed_main model=${bModel || '?'} msgs=${bCount}`);
+                    return buildRequestSnapshot({
+                        ...parsedBody,
+                        model: bModel || getActiveModelName(),
+                        type: runtime.mainGenReqType || 'normal',
+                    });
                 }
             }
 
-            // No matching CHAT_COMPLETION_SETTINGS_READY snapshot -> direct side-call (e.g., LittleWhiteBox summary)!
+            // No matching main snapshot -> direct side-call (e.g., LittleWhiteBox summary)!
             pushDebugLog('fetch_match', `mode=side_call model=${bModel || '?'} msgs=${bCount} schema=${hasSchema} pending=${runtime.pendingSnapshots.length}`);
             return {
                 ts: now,
@@ -2686,7 +3015,7 @@
             };
         }
 
-        // Compressed body (Blob/Uint8Array from requestCompression): pop oldest main snapshot within 15s
+        // Compressed body (Blob/Uint8Array from requestCompression): pop oldest main snapshot within 90s
         if (runtime.pendingSnapshots.length > 0) {
             return runtime.pendingSnapshots.shift();
         }
@@ -2721,10 +3050,67 @@
         };
     }
 
+    function ensureMissingPillsInDom() {
+        const settings = getSettings();
+        if (!settings.enabled || !settings.showMessagePill) return;
+        if (runtime.pendingAttachRecord) {
+            tryAttachPendingRecord(null, true, false);
+        }
+        const chat = getCtx()?.chat;
+        if (!Array.isArray(chat) || !chat.length) return;
+        for (let i = Math.max(0, chat.length - 40); i < chat.length; i++) {
+            const rec = chat[i]?.extra?.cacheRadar;
+            if (!rec) continue;
+            const mesEl = document.querySelector(`.mes[mesid="${i}"]`);
+            if (mesEl && !mesEl.querySelector('.stcr-pill-wrap[data-stcr="1"]')) {
+                renderPillForMessage(i, rec);
+            }
+        }
+    }
+
+    function ensureChatMutationObserver() {
+        const chatEl = document.getElementById('chat');
+        if (!chatEl || runtime.chatObserverTarget === chatEl) return;
+        if (runtime.chatObserver) {
+            try { runtime.chatObserver.disconnect(); } catch {}
+        }
+        runtime.chatObserverTarget = chatEl;
+        runtime.chatObserver = new MutationObserver((mutations) => {
+            // Ignore mutations caused solely by our own .stcr-pill-wrap nodes
+            let relevant = false;
+            for (const m of mutations) {
+                for (const n of m.addedNodes) {
+                    if (n.nodeType === 1 && !n.classList?.contains('stcr-pill-wrap') && !n.closest?.('.stcr-pill-wrap')) {
+                        relevant = true;
+                        break;
+                    }
+                }
+                if (relevant) break;
+            }
+            if (!relevant) return;
+            clearTimeout(runtime.observerDebounceId);
+            runtime.observerDebounceId = setTimeout(() => {
+                ensureMissingPillsInDom();
+            }, 180);
+        });
+        runtime.chatObserver.observe(chatEl, { childList: true, subtree: true });
+    }
+
     function bindEvents() {
         const ctx = getCtx();
         if (!ctx || !ctx.eventSource || !ctx.eventTypes) return;
         const { eventSource, eventTypes } = ctx;
+
+        if (eventTypes.GENERATION_STARTED) {
+            eventSource.on(eventTypes.GENERATION_STARTED, (type, _opts, dryRun) => {
+                if (dryRun) return;
+                const t = String(type || 'normal').toLowerCase();
+                if (t !== 'quiet' && t !== 'impersonate') {
+                    runtime.inFlightMainGen = true;
+                    runtime.mainGenReqType = t;
+                }
+            });
+        }
 
         if (eventTypes.CHAT_COMPLETION_SETTINGS_READY) {
             eventSource.on(eventTypes.CHAT_COMPLETION_SETTINGS_READY, (data) => {
@@ -2769,22 +3155,43 @@
             });
         }
 
-        if (eventTypes.GENERATION_ENDED) {
-            eventSource.on(eventTypes.GENERATION_ENDED, () => {
-                setTimeout(() => tryAttachPendingRecord(null, true), 500);
-                setTimeout(() => renderAllSavedPillsInChat(), 1600);
+        if (eventTypes.GENERATION_STOPPED) {
+            eventSource.on(eventTypes.GENERATION_STOPPED, () => {
+                runtime.inFlightMainGen = false;
+                setTimeout(() => tryAttachPendingRecord(null, true, false), 180);
+                setTimeout(() => tryAttachPendingRecord(null, true, true), 900);
+                setTimeout(() => ensureMissingPillsInDom(), 1600);
             });
         }
 
-            if (eventTypes.CHAT_CHANGED) {
+        if (eventTypes.GENERATION_ENDED) {
+            eventSource.on(eventTypes.GENERATION_ENDED, () => {
+                runtime.inFlightMainGen = false;
+                setTimeout(() => tryAttachPendingRecord(null, true, false), 350);
+                setTimeout(() => tryAttachPendingRecord(null, true, true), 1200);
+                setTimeout(() => ensureMissingPillsInDom(), 1800);
+            });
+        }
+
+        if (eventTypes.MORE_MESSAGES_LOADED) {
+            eventSource.on(eventTypes.MORE_MESSAGES_LOADED, () => {
+                setTimeout(() => ensureMissingPillsInDom(), 150);
+            });
+        }
+
+        if (eventTypes.CHAT_CHANGED) {
             eventSource.on(eventTypes.CHAT_CHANGED, () => {
                 runtime.pendingAttachRecord = null;
+                runtime.inFlightMainGen = false;
                 setTimeout(() => {
+                    ensureChatMutationObserver();
                     hydrateLastTurnFromHistory();
                     renderAllSavedPillsInChat();
                     updateDashboardUI();
                     updateFloatingChip();
                 }, 300);
+                setTimeout(() => ensureMissingPillsInDom(), 1200);
+                setTimeout(() => ensureMissingPillsInDom(), 2600);
             });
         }
 
@@ -2827,14 +3234,17 @@
                 });
             });
             bindEvents();
+            ensureChatMutationObserver();
             updateDashboardUI();
             updateFloatingChip();
             setTimeout(() => {
+                ensureChatMutationObserver();
                 hydrateLastTurnFromHistory();
                 renderAllSavedPillsInChat();
                 updateDashboardUI();
                 updateFloatingChip();
             }, 800);
+            setTimeout(() => ensureMissingPillsInDom(), 2200);
             if (!runtime.timerId) {
                 let tickCount = 0;
                 runtime.timerId = setInterval(() => {
