@@ -1,5 +1,5 @@
 /**
- * 账单雷达 ST-CacheRadar v1.7.2
+ * 账单雷达 ST-CacheRadar v1.8.0
  * Author: 太一
  *
  * Pure frontend SillyTavern extension (Gemini 4 specialized, multi-provider compatible):
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXT_KEY = 'ST_CacheRadar';
-    const VERSION = '1.7.2';
+    const VERSION = '1.8.0';
     const AUTHOR = '太一';
     const OK_LOCK_REGEX = /single (?:brief check|token)\s*\("OK"\)|immediately.*?"OK"|end native\/internal thinking immediately/i;
     const OK_LOCK_TEXT = '\n\n[Internal Thinking Limit]\n- End native/internal thinking IMMEDIATELY after a single brief check ("OK").\n- If the active preset specifies a visible thinking/scratchpad tag, put all planning there; otherwise begin the reply directly without lengthy hidden reasoning.';
@@ -62,6 +62,7 @@
         defaultCacheRate: 0.15,
         defaultOutRate: 15.0,
         thoughtsWarnThreshold: 150,
+        pitfallChecklist: {},
         stats: {
             todayDate: '',
             todayUsd: 0,
@@ -701,8 +702,10 @@
         // Case 2: Partial cache hit (20% ~ 69%)
         if (hitPct >= 20) {
             let reason = `部分命中 ${hitPct.toFixed(1)}%`;
-            let shortTag = '中段变动';
-            let fixTip = '常见于记忆插件深度注入偏移（如重生成后错位）、刚总结/隐藏楼层或世界书中段插入；可复制诊断包排查。';
+            let shortTag = currSnap?.reqType === 'regenerate' ? 'Regenerate错位' : '中段变动';
+            let fixTip = currSnap?.reqType === 'regenerate'
+                ? '检测到本楼点了 Regenerate（删楼重新生成），极易导致深度注入或楼层索引错位！重刷请改用消息气泡右下角的滑块（Swipe >）切换。'
+                : '常见于记忆插件深度注入偏移（重刷建议用气泡滑块代替 Regenerate）、刚总结/隐藏楼层或世界书中段插入；可复制诊断包排查。';
             let diffSnippet = '';
             let diffMeta = '';
             if (prevSnap && currSnap.sysHash === prevSnap.sysHash) {
@@ -850,6 +853,21 @@
                 fixTip: '若触发滑窗（每楼都在掉头），请及时做一次大总结并隐藏旧楼层，避免楼楼 0% 缓存！',
                 diffSnippet: '',
                 diffMeta: `c0 changed (${prevSnap.c0Hash} -> ${currSnap.c0Hash}), msgs ${prevSnap.chatMsgCount} -> ${currSnap.chatMsgCount}`,
+                alerts,
+                canOfferOkLock,
+                gapSec,
+            };
+        }
+
+        if (currSnap.reqType === 'regenerate') {
+            return {
+                level: 'bad',
+                code: 'REGENERATE_SHIFT',
+                shortTag: '点了Regenerate',
+                reason: '使用了 Regenerate（删楼重新生成），导致楼层深度或上下文索引错位引发缓存失效',
+                fixTip: '重刷回复请尽量少用菜单里的 Regenerate，改用消息气泡右下角的滑块（Swipe >）原位切换！',
+                diffSnippet: '',
+                diffMeta: `reqType=regenerate`,
                 alerts,
                 canOfferOkLock,
                 gapSec,
@@ -1243,6 +1261,7 @@
             over200k: rec.over200k,
             sysHash: rec.sysHash,
             okLockMode: rec.okLockMode,
+            reqType: rec.reqType || 'normal',
             ttftMs: rec.ttftMs || 0,
             totalMs: rec.totalMs || 0,
             isEstimated: Boolean(rec.isEstimated),
@@ -1869,11 +1888,15 @@
         }
     }
 
-    // Accurate read-only Preset Cache Hygiene Audit
+    const AI_SELF_CHECK_PROMPT = '请对上传的酒馆预设/角色卡做只读体检，勿乱删灵魂设定：1.统计chatHistory前后启用字数，标出后置静态大块、前置动态宏与G4失效的thinkingBudget:0；2.挑出可精简的重复设定、过长思考链与末尾行动选项提示，必须列出修改前后Diff对比供我核对；3.打0-100分，列可前移项与须留后的强约束，确认Diff后再保原identifier导出。';
+
+    // Comprehensive read-only Pitfall Health Checkup + Interactive Self-Check Checklist (v1.8.0)
     function auditCurrentPreset() {
         const ctx = getCtx();
         const oai = ctx?.chatCompletionSettings;
         const settings = getSettings();
+        settings.pitfallChecklist = (settings.pitfallChecklist && typeof settings.pitfallChecklist === 'object') ? settings.pitfallChecklist : {};
+
         if (!oai || !Array.isArray(oai.prompts)) {
             return { score: 0, html: '未检测到当前 Chat Completion 预设。' };
         }
@@ -1893,10 +1916,14 @@
         const cacheBusters = [];
         const depthBusters = [];
         const preNonSys = [];
+        const postFatBlocks = [];
+        const cotEntries = [];
+        const nextStepOptionEntries = [];
         let allEnabledText = '';
 
-        // Strictly dynamic macros that change across turns (static preset-assembly {{getvar::}} is NOT a false alarm!)
         const dynamicMacroRe = /\{\{(?!\/\/)(random|roll|pick|time|date|isotime|isodate|datetimeformat|weekday|idle_duration|lastUserMessage|lastMessage|lastMessageId)(?:::|\s|\}\})/i;
+        const cotRe = /<thinking>|<thought>|思维链|思考链|cot\b|scratchpad/i;
+        const nextStepOptionRe = /下一步[^\n]{0,16}(?:怎么做|行动|选项|建议|提示|走向)|行动选项|剧情选项|三个选项|可选行动|选择支|末尾[^\n]{0,10}选项/i;
 
         for (const item of order) {
             if (!item || !item.enabled) continue;
@@ -1907,69 +1934,116 @@
             const pr = pmap[item.identifier];
             if (!pr || pr.marker) continue;
             const c = String(pr.content || '');
+            const pName = pr.name || item.identifier;
             allEnabledText += '\n' + c;
 
-            // @D absolute in-chat depth injections sit INSIDE chatHistory regardless of list position
+            if (cotRe.test(pName + '\n' + c)) {
+                cotEntries.push(`${pName}(${c.length}字)`);
+            }
+            if (nextStepOptionRe.test(pName + '\n' + c)) {
+                nextStepOptionEntries.push(pName);
+            }
+
             if (pr.injection_position === 1) {
                 depthInjectCount += 1;
                 const dm = c.match(dynamicMacroRe);
-                if (dm) depthBusters.push(`${pr.name || item.identifier} (@D${pr.injection_depth ?? 0}) → ${dm[0]}`);
+                if (dm) depthBusters.push(`${pName} (@D${pr.injection_depth ?? 0}) → ${dm[0]}`);
                 continue;
             }
 
             if (!seenChat) {
                 preChars += c.length;
                 if (pr.role && pr.role !== 'system') {
-                    preNonSys.push(`${pr.name || item.identifier} (${pr.role})`);
+                    preNonSys.push(`${pName} (${pr.role})`);
                 }
                 const dm = c.match(dynamicMacroRe);
                 if (dm) {
-                    cacheBusters.push(`${pr.name || item.identifier} → ${dm[0]}`);
+                    cacheBusters.push(`${pName} → ${dm[0]}`);
                 }
             } else {
                 postChars += c.length;
+                if (c.length >= 600) {
+                    postFatBlocks.push({ name: pName, len: c.length });
+                }
             }
         }
+        postFatBlocks.sort((a, b) => b.len - a.len);
+
+        // Scan active Character Card + User Persona size (read-only)
+        let charChars = 0;
+        let charExChars = 0;
+        let charNameLabel = '';
+        try {
+            const ch = (ctx?.characters && ctx?.characterId !== undefined && ctx?.characterId !== null)
+                ? ctx.characters[ctx.characterId]
+                : null;
+            if (ch) {
+                charNameLabel = ch.name || '';
+                const ex = String(ch.mes_example || '');
+                charExChars = ex.length;
+                charChars += String(ch.description || '').length +
+                    String(ch.personality || '').length +
+                    String(ch.scenario || '').length +
+                    ex.length +
+                    String(ch.data?.system_prompt || '').length +
+                    String(ch.data?.post_history_instructions || '').length;
+            }
+            charChars += String(ctx?.powerUserSettings?.persona_description || '').length;
+        } catch {}
+
+        // Scan recent chat habits from settings.history (last 30 requests)
+        const hist = Array.isArray(settings.history) ? settings.history : [];
+        const mainHist = hist.filter(r => r && r.isMainChatCall !== false);
+        const sideHist = hist.filter(r => r && r.isMainChatCall === false);
+        const regenTurns = mainHist.filter(r => r.reqType === 'regenerate' || r.diag?.code === 'REGENERATE_SHIFT');
+        const swipeTurns = mainHist.filter(r => r.reqType === 'swipe');
+        const longPresetDrops = mainHist.filter(r => (r.promptTokens || 0) >= 15000 && (r.diag?.code === 'PRESET_SWITCHED' || r.diag?.code === 'PRESET_TOGGLE'));
+        const idleTimeoutDrops = mainHist.filter(r => r.diag?.code === 'IDLE_TIMEOUT');
+        const expensiveSideCalls = sideHist.filter(r => /argon|carbon|neon|pro|opus|sonnet/i.test(String(r.model || '')));
 
         let score = 100;
-        const findings = [];
+        const staticFindings = [];
+        const habitFindings = [];
+        const autoPassed = {};
 
+        // 1. Static Config & Output Bloat Checks
         if (isGemini && oai.use_sysprompt === false) {
             score -= 15;
-            findings.push(`🔴 <b>未开启「使用系统提示词 (use_sysprompt)」</b>：Gemini 建议开启此项以将前置静态规则完整打包进 systemInstruction`);
+            staticFindings.push(`🔴 <b>未开启「使用系统提示词 (use_sysprompt)」</b>：Gemini 建议开启此项以将前置静态规则打包进 systemInstruction`);
         }
 
         if (cacheBusters.length) {
-            score -= 35;
-            findings.push(`🔴 <b>发现前置炸缓存动态宏</b>：${cacheBusters.slice(0, 3).map(escapeHtml).join('、')} — 建议关闭或移至 chatHistory 后`);
+            score -= 30;
+            staticFindings.push(`🔴 <b>前置炸缓存动态宏</b>：${cacheBusters.slice(0, 3).map(escapeHtml).join('、')} — 每楼变动会导致 0% 缓存（1.12 起还要多交 1.25 倍写入费），请关闭或移至 chatHistory 后`);
         } else {
-            findings.push(`✅ 前置区（chatHistory 前）无随机/时间/变量炸缓存宏`);
+            autoPassed.noMacro = true;
+            staticFindings.push(`✅ 前置区（chatHistory 前）无随机/时间炸缓存动态宏`);
         }
 
         if (depthBusters.length) {
             score -= 10;
-            findings.push(`🟡 <b>发现 @D 深度注入动态宏</b>：${depthBusters.slice(0, 2).map(escapeHtml).join('、')} — 若深度靠前可能打断中段缓存`);
-        } else if (depthInjectCount > 0) {
-            findings.push(`ℹ️ 检测到 ${depthInjectCount} 条 @D 深度注入条目（不计入前置 systemInstruction）`);
+            staticFindings.push(`🟡 <b>@D 深度注入含动态宏</b>：${depthBusters.slice(0, 2).map(escapeHtml).join('、')} — 若深度靠前会截断中段缓存`);
         }
 
         if (preNonSys.length) {
-            score -= 15;
-            findings.push(`🟡 <b>chatHistory 前存在非 system 角色</b>：${preNonSys.slice(0, 3).map(escapeHtml).join('、')} — 可能截断 systemInstruction 打包`);
-        } else {
-            findings.push(`✅ chatHistory 前角色全部为 system，利于稳定打包前缀`);
+            score -= 12;
+            staticFindings.push(`🟡 <b>chatHistory 前存在非 system 角色</b>：${preNonSys.slice(0, 3).map(escapeHtml).join('、')} — 可能截断 systemInstruction 打包`);
         }
 
         const total = preChars + postChars;
         const postPct = total > 0 ? (postChars / total) * 100 : 0;
+        const fatTopStr = postFatBlocks.length
+            ? `（大块条目：${postFatBlocks.slice(0, 3).map(b => `${escapeHtml(b.name)} ${b.len}字`).join('、')}）`
+            : '';
         if (postChars > 10000) {
-            score -= 25;
-            findings.push(`🔴 <b>后置未缓存区过胖</b>：chatHistory 后有 <b>${postChars.toLocaleString()} 字</b>（占 ${postPct.toFixed(0)}%），每楼全价重买！建议将纯静态大块前移到 chatHistory 前`);
+            score -= 22;
+            staticFindings.push(`🔴 <b>后置未缓存区过胖</b>：chatHistory 后有 <b>${postChars.toLocaleString()} 字</b>（占 ${postPct.toFixed(0)}%）${fatTopStr}，每楼全价重买！请将纯静态大块挪到 chatHistory 前，只留强约束在后面`);
         } else if (postChars > 6000) {
             score -= 10;
-            findings.push(`🟡 后置未缓存区偏大（${postChars.toLocaleString()} 字，占 ${postPct.toFixed(0)}%），可考虑把纯静态规则前移`);
+            staticFindings.push(`🟡 <b>后置未缓存区偏大</b>（${postChars.toLocaleString()} 字，占 ${postPct.toFixed(0)}%）${fatTopStr}，可把纯静态大块前移吃 0.5 折缓存`);
         } else {
-            findings.push(`✅ 前后配比优秀：前置可缓存 ${preChars.toLocaleString()} 字 ｜ 后置仅 ${postChars.toLocaleString()} 字`);
+            autoPassed.orderOk = true;
+            staticFindings.push(`✅ 前后位置配比优秀：前置可缓存 ${preChars.toLocaleString()} 字 ｜ 后置仅 ${postChars.toLocaleString()} 字`);
         }
 
         if (isGemini4ThinkingModel(activeModel) || isGemini) {
@@ -1978,30 +2052,121 @@
             const customBodyStr = String(oai.custom_include_body || '');
             const hasOldBudget0 = /thinkingBudget["']?\s*:\s*0/i.test(allEnabledText + '\n' + customBodyStr);
             if (hasPresetOkLock || hasPluginOkLock) {
-                findings.push(`✅ 已启用 Gemini 4 2-token "OK" 隐藏思考省钱锁（${hasPresetOkLock ? '原预设自带' : '插件自动尾注'}）`);
+                autoPassed.okLock = true;
+                staticFindings.push(`✅ 已启用 Gemini 4 隐藏思考「OK 锁」（${hasPresetOkLock ? '原预设自带' : '插件自动尾注'}，压至 ~2 tok）`);
             } else if (hasOldBudget0) {
-                score -= 20;
-                findings.push(`🔴 <b>检测到旧版 thinkingBudget: 0</b>：对 Gemini 4 往往无效，容易后台暗烧隐藏思考！建议开启上方「自动加 OK 思考锁」`);
+                score -= 18;
+                staticFindings.push(`🔴 <b>残留失效的 thinkingBudget: 0</b>：对 Gemini 4 关不掉内置思考，后台易偷跑几千 tok！请开启上方「自动加 OK 思考锁」`);
             } else if (isGemini4ThinkingModel(activeModel)) {
                 score -= 15;
-                findings.push(`🟡 未检测到 Gemini 4 隐藏思考锁（建议开启上方「自动加 OK 思考锁」防暗烧，不改原预设）`);
+                staticFindings.push(`🟡 未开启 Gemini 4 隐藏思考「OK 锁」（建议勾选上方自动 OK 锁防后台暗烧）`);
             }
+        }
+
+        if (charChars > 6500) {
+            score -= 6;
+            staticFindings.push(`🟡 <b>角色卡+自设人设偏重（共 ${charChars.toLocaleString()} 字${charExChars > 2000 ? `，其中示例对话 ${charExChars.toLocaleString()} 字` : ''}）</b>：1.12 起暖机写缓存收 1.25 倍，可让 AI 帮精简重复设定（<b>必看前后 Diff</b> 防砍丢魂）`);
+        } else if (charChars > 0) {
+            staticFindings.push(`✅ 当前角色卡${charNameLabel ? `「${escapeHtml(charNameLabel)}」` : ''}+自设体量适中（${charChars.toLocaleString()} 字）`);
+        }
+
+        if (nextStepOptionEntries.length) {
+            score -= 8;
+            staticFindings.push(`🟡 <b>检测到「下一步行动选项/提示」条目</b>（${nextStepOptionEntries.slice(0, 2).map(escapeHtml).join('、')}）：无论缓存怎么打折输出都最贵，建议关掉此类提示自己想怎么回，每楼立省几百输出 tok！`);
+        } else {
+            autoPassed.noNextOptions = true;
+        }
+
+        if (cotEntries.length) {
+            staticFindings.push(`ℹ️ 已启用外显思考链（${cotEntries.slice(0, 2).map(escapeHtml).join('、')}）：外显思考链按高价输出计费，若单楼仍贵可适当压短思考链`);
         }
 
         if (!oai.stream_openai) {
             score -= 5;
-            findings.push(`🟡 当前「流式传输」为关闭状态：Google/Claude 非流式模式宿主不透传 usage，建议开启流式`);
+            staticFindings.push(`🟡 当前「流式传输」为关闭状态：非流式可能拿不到实时缓存 usage，建议开启`);
+        }
+
+        // 2. Recent Gameplay & Habit Checks
+        if (regenTurns.length > 0) {
+            score -= 10;
+            habitFindings.push(`🟡 <b>近期使用了 ${regenTurns.length} 次 Regenerate 重新生成</b>：删楼重发极易导致楼层与深度注入错位炸缓存！重刷请改用气泡右下角<b>滑块（Swipe &gt;）</b>替代`);
+        } else if (mainHist.length > 0) {
+            autoPassed.useSwipe = true;
+            habitFindings.push(`✅ 重刷习惯健康：近期零 Regenerate 删楼重发${swipeTurns.length ? `（已用滑块切换 ${swipeTurns.length} 次）` : ''}`);
+        }
+
+        if (expensiveSideCalls.length > 0) {
+            const mNames = [...new Set(expensiveSideCalls.map(r => r.model))].slice(0, 2).map(escapeHtml).join('/');
+            score -= 12;
+            habitFindings.push(`🔴 <b>检测到后台总结/副请求使用了高价模型（${mNames}）</b>：总结记得拉到 20 多楼一次，并单独换成<b>其他便宜模型（如 Flash）</b>跑！`);
+        } else if (sideHist.length > 0) {
+            autoPassed.cheapSummary = true;
+            habitFindings.push(`✅ 后台副请求/总结已使用轻量模型`);
+        }
+
+        if (longPresetDrops.length > 0) {
+            score -= 8;
+            habitFindings.push(`🟡 <b>近期在长文中途切预设/动开关 ${longPresetDrops.length} 次</b>：大文本切一次就重交整段暖机费，建议<b>先开短文小窗定好风格</b>再跑长线`);
+        } else if (mainHist.length >= 3) {
+            autoPassed.shortTest = true;
+        }
+
+        if (idleTimeoutDrops.length >= 2) {
+            score -= 5;
+            habitFindings.push(`🟡 <b>近期有 ${idleTimeoutDrops.length} 次闲置超保活期断聊重暖机</b>：1.12 起 G4 写缓存收 1.25 倍且默认仅保活 5 分钟，尽量盯右下角秒表集中连聊`);
+        } else if (mainHist.length >= 3) {
+            autoPassed.contChat = true;
+        }
+
+        if (!habitFindings.length) {
+            habitFindings.push(`ℹ️ 暂未抓到近期操作坏习惯（跑几楼后可自动检测 Regenerate 错位、断聊超时与贵模型跑总结）`);
         }
 
         score = Math.max(0, Math.min(100, score));
         const badgeCls = score >= 85 ? 'stcr-score-good' : score >= 60 ? 'stcr-score-mid' : 'stcr-score-bad';
+
+        // 3. Interactive 9-Item Pitfall Self-Check Table
+        const CHECKLIST_ITEMS = [
+            { key: 'okLock',        auto: autoPassed.okLock,        txt: '1. <b>开 OK 思考锁</b>：G4 关不掉内置思考，已开 OK 锁压到 2 tok' },
+            { key: 'orderOk',       auto: autoPassed.orderOk,       txt: '2. <b>静态设定前移</b>：chatHistory 后的纯静态大块已挪到前面（强约束留后面）' },
+            { key: 'noMacro',       auto: autoPassed.noMacro,       txt: '3. <b>清空前置动态宏</b>：chatHistory 前无 random / time 等每楼变动宏' },
+            { key: 'useSwipe',      auto: autoPassed.useSwipe,      txt: '4. <b>滑块代替 Regenerate</b>：重刷改用气泡右下角滑块切换，防删楼错位炸缓存' },
+            { key: 'shortTest',     auto: autoPassed.shortTest,     txt: '5. <b>短文定风再跑长线</b>：不在几万字长文里频繁切预设/开关试风格' },
+            { key: 'cheapSummary',  auto: autoPassed.cheapSummary,  txt: '6. <b>低频总结 + 换便宜模型</b>：20 多楼一总结，且总结单独绑便宜模型（如 Flash）' },
+            { key: 'contChat',      auto: autoPassed.contChat,      txt: '7. <b>5 分钟内集中连聊</b>：应对 1.12 写缓存涨 1.25 倍新规，减少断聊重复暖机' },
+            { key: 'trimDiff',      auto: false,                    txt: '8. <b>AI 精简卡与预设（必看 Diff）</b>：砍掉重复人设废话，逐条核对前后 Diff 防丢魂' },
+            { key: 'trimCotOpt',    auto: autoPassed.noNextOptions, txt: '9. <b>压短思考链 + 关下一步提示</b>：输出永远死贵！关掉末尾选项提示自己想怎么回' },
+        ];
+
+        const doneCount = CHECKLIST_ITEMS.filter(it => Boolean(settings.pitfallChecklist[it.key] || it.auto)).length;
+
+        const checklistRowsHtml = CHECKLIST_ITEMS.map(it => {
+            const isChecked = Boolean(settings.pitfallChecklist[it.key] || it.auto);
+            return `<label class="stcr-check-row ${isChecked ? 'stcr-chk-done' : ''}" data-stcr-chk-row="${it.key}">
+                <input type="checkbox" data-stcr-chk="${it.key}" ${isChecked ? 'checked' : ''} />
+                <span class="stcr-chk-txt">${it.txt}${it.auto ? '<span class="stcr-auto-ok">自动检测已达标</span>' : ''}</span>
+            </label>`;
+        }).join('');
+
         const html = `
-            <div style="margin-bottom:6px;">
-                <b>📋 预设体检：「${escapeHtml(presetName)}」</b>
-                <span class="${badgeCls}" style="float:right;font-weight:800;">${score} / 100 分</span>
+            <div style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <b>🩺 踩坑全面体检：「${escapeHtml(presetName)}」</b>
+                <span class="${badgeCls}" style="font-weight:800;white-space:nowrap;">${score} / 100 分</span>
             </div>
-            <div>${findings.map(f => `<div style="margin:3px 0;">${f}</div>`).join('')}</div>
-            <div style="margin-top:6px;opacity:0.72;font-size:11px;">纯只读体检，不修改任何预设文件</div>
+            <div class="stcr-audit-sec-title"><span>🔍 预设 · 角色卡 · 输出内鬼扫描</span><span style="opacity:0.68;font-weight:600;">纯只读零修改</span></div>
+            <div>${staticFindings.map(f => `<div style="margin:3px 0;">${f}</div>`).join('')}</div>
+            <div class="stcr-audit-sec-title"><span>🕹️ 近期操作习惯抓虫（近 ${hist.length} 次请求）</span></div>
+            <div>${habitFindings.map(f => `<div style="margin:3px 0;">${f}</div>`).join('')}</div>
+            <details class="stcr-check-fold" open>
+                <summary class="stcr-check-summary">
+                    <span>📝 9 项烧钱暗坑自查清单（点击逐项核对）</span>
+                    <span id="stcr-chk-progress">${doneCount} / 9 已达标</span>
+                </summary>
+                <div class="stcr-check-list">${checklistRowsHtml}</div>
+                <div style="margin-top:7px;display:flex;gap:6px;">
+                    <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-copy-aiprompt" style="width:100%;font-size:11.3px;padding:5px 8px;">📋 复制「AI 体检 + 精简前后 Diff」自检词</button>
+                </div>
+            </details>
         `;
         return { score, html };
     }
@@ -2832,7 +2997,7 @@
                 <!-- 2. High-Frequency Primary Actions -->
                 <div class="stcr-actions" style="margin-bottom:8px;">
                     <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-adv" style="flex:1;">📊 逐楼费用拆分图</button>
-                    <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-audit" style="flex:1;">🩺 体检当前预设</button>
+                    <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-audit" style="flex:1;">🩺 踩坑体检 & 自查表</button>
                 </div>
                 <div class="stcr-audit-box" id="stcr-audit-box"></div>
 
@@ -3054,6 +3219,24 @@
             const res = auditCurrentPreset();
             box.innerHTML = res.html;
             box.classList.add('stcr-open');
+            box.querySelectorAll('input[data-stcr-chk]').forEach(chk => {
+                chk.addEventListener('change', (ev) => {
+                    const k = ev.target.getAttribute('data-stcr-chk');
+                    if (!k) return;
+                    const s = getSettings();
+                    s.pitfallChecklist = (s.pitfallChecklist && typeof s.pitfallChecklist === 'object') ? s.pitfallChecklist : {};
+                    s.pitfallChecklist[k] = Boolean(ev.target.checked);
+                    saveSettings();
+                    const row = box.querySelector(`[data-stcr-chk-row="${k}"]`);
+                    if (row) row.classList.toggle('stcr-chk-done', Boolean(ev.target.checked));
+                    const totalChecked = box.querySelectorAll('input[data-stcr-chk]:checked').length;
+                    const prog = box.querySelector('#stcr-chk-progress');
+                    if (prog) prog.textContent = `${totalChecked} / 9 已达标`;
+                });
+            });
+            box.querySelector('#stcr-btn-copy-aiprompt')?.addEventListener('click', () => {
+                copyTextReliable(AI_SELF_CHECK_PROMPT, '已复制「AI 体检 + 精简前后 Diff」自检提示词！');
+            });
         });
         document.getElementById('stcr-btn-copy')?.addEventListener('click', async () => {
             const s = getSettings();

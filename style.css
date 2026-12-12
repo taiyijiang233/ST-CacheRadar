@@ -1730,3 +1730,103 @@ body[data-stcr-theme="matcha"] #stcr-drawer .stcr-zen-bar.stcr-zen-on {
     background: #dcf5e7;
     border-color: #1b8a5a;
 }
+
+/* v1.8.0 Full Pitfall Health Checkup & Interactive Self-Check Checklist */
+.stcr-audit-sec-title {
+    font-size: 11.5px;
+    font-weight: 800;
+    margin: 9px 0 5px;
+    padding-bottom: 3px;
+    border-bottom: 1px dashed rgba(255, 255, 255, 0.14);
+    opacity: 0.95;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+.stcr-check-fold {
+    margin-top: 9px;
+    border-radius: 8px;
+    border: 1px solid rgba(52, 211, 153, 0.28);
+    background: rgba(16, 185, 129, 0.06);
+    padding: 6px 8px;
+}
+.stcr-check-summary {
+    cursor: pointer;
+    font-size: 11.8px;
+    font-weight: 800;
+    user-select: none;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+.stcr-check-list {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.stcr-check-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: 11.3px;
+    line-height: 1.4;
+    padding: 4px 5px;
+    border-radius: 6px;
+    cursor: pointer;
+    background: rgba(255, 255, 255, 0.03);
+}
+.stcr-check-row:hover {
+    background: rgba(255, 255, 255, 0.07);
+}
+.stcr-check-row input[type="checkbox"] {
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+.stcr-check-row.stcr-chk-done span.stcr-chk-txt {
+    opacity: 0.68;
+    text-decoration: line-through;
+}
+.stcr-auto-ok {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 800;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.22);
+    color: #6ee7b7;
+    margin-left: 4px;
+    text-decoration: none !important;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-audit-sec-title {
+    border-bottom-color: rgba(45, 138, 97, 0.25);
+    color: #143625;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-audit-sec-title {
+    border-bottom-color: rgba(225, 29, 89, 0.22);
+    color: #4a192c;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-check-fold {
+    background: #eefaf3;
+    border-color: #8cd0ac;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-check-fold {
+    background: #fff5f8;
+    border-color: #f48fb1;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-check-row {
+    background: rgba(255, 255, 255, 0.78);
+    color: #163324;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-check-row {
+    background: rgba(255, 255, 255, 0.82);
+    color: #4a192c;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-auto-ok {
+    background: #d1f4e0;
+    color: #0b6e46;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-auto-ok {
+    background: #ffe0eb;
+    color: #be123c;
+}
