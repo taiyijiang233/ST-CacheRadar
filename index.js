@@ -1,5 +1,5 @@
 /**
- * 账单雷达 ST-CacheRadar v1.6.3
+ * 账单雷达 ST-CacheRadar v1.7.0
  * Author: 太一
  *
  * Pure frontend SillyTavern extension (Gemini 4 specialized, multi-provider compatible):
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXT_KEY = 'ST_CacheRadar';
-    const VERSION = '1.6.3';
+    const VERSION = '1.7.0';
     const AUTHOR = '太一';
     const OK_LOCK_REGEX = /single (?:brief check|token)\s*\("OK"\)|immediately.*?"OK"|end native\/internal thinking immediately/i;
     const OK_LOCK_TEXT = '\n\n[Internal Thinking Limit]\n- End native/internal thinking IMMEDIATELY after a single brief check ("OK").\n- If the active preset specifies a visible thinking/scratchpad tag, put all planning there; otherwise begin the reply directly without lengthy hidden reasoning.';
@@ -40,6 +40,7 @@
 
     const DEFAULT_SETTINGS = {
         enabled: true,
+        theme: 'emerald',
         geminiOnlyMode: false,
         autoOkLock: true,
         showMessagePill: true,
@@ -51,6 +52,10 @@
         usdToRmb: 6.68,
         priceMultiplier: 1.0,
         multiplierBySource: {},
+        balanceEnabled: false,
+        balanceUsd: null,
+        balanceInitUsd: null,
+        balanceUpdatedAt: 0,
         rateVersion: '2026-12',
         defaultInRate: 3.0,
         defaultCacheRate: 0.15,
@@ -109,12 +114,13 @@
         const oai = getCtx()?.chatCompletionSettings;
         const src = getActiveSourceName();
         const model = getActiveModelName() || '(unknown)';
+        const chipEl = document.getElementById('stcr-floating-chip');
         const header = [
             `=== ST-CacheRadar v${VERSION} 脱敏排障日志 ===`,
-            `time=${new Date().toISOString()} | source=${src} | model=${model}`,
+            `time=${new Date().toISOString()} | source=${src} | model=${model} | theme=${s.theme || 'emerald'}`,
             `enabled=${Boolean(s.enabled)} | pill=${Boolean(s.showMessagePill)} | chip=${Boolean(s.showFloatingChip)} | geminiOnly=${Boolean(s.geminiOnlyMode)} | autoOkLock=${Boolean(s.autoOkLock)}`,
             `stream_openai=${oai ? String(oai.stream_openai) : 'n/a'} | use_sysprompt=${oai ? String(oai.use_sysprompt) : 'n/a'} | mult=${getEffectiveMultiplier(src, s)} | rate=${s.usdToRmb}`,
-            `noUsageStreak=${runtime.noUsageStreak} | pendingSnaps=${runtime.pendingSnapshots.length} | hasPendingAttach=${Boolean(runtime.pendingAttachRecord)}`,
+            `noUsageStreak=${runtime.noUsageStreak} | pendingSnaps=${runtime.pendingSnapshots.length} | lastTs=${runtime.lastTurnFinishedAt} | chipDOM=${chipEl ? (chipEl.className || 'emptyCls') + ':' + chipEl.textContent.replace(/\s+/g, '') : 'missing'}`,
         ];
         const hist = (s.history || []).slice(0, 6).map((h, i) =>
             `  [${i}] ${h.model} | in=${h.promptTokens} cached=${h.cachedTokens}(${h.hitPct}%) out=${h.outputTokens} think=${h.thoughtsTokens} | main=${h.isMainChatCall !== false} | code=${h.diag?.code || '-'}`
@@ -1073,6 +1079,11 @@
         settings.stats.totalTurns += 1;
         if (hitPct >= 50) settings.stats.totalHitTurns += 1;
 
+        if (settings.balanceEnabled && typeof settings.balanceUsd === 'number' && Number.isFinite(settings.balanceUsd)) {
+            settings.balanceUsd = Number((settings.balanceUsd - usd).toFixed(6));
+            pushDebugLog('balance', `deduct=$${usd.toFixed(4)} -> remain=$${settings.balanceUsd.toFixed(4)}`);
+        }
+
         if (isMainChatCall) {
             const snapBrief = {
                 model,
@@ -1259,36 +1270,34 @@
 
         const levelCls = `stcr-${rec.diag?.level || 'mid'}`;
         const hitText = rec.cachedTokens > 0
-            ? `缓存 <b>${rec.hitPct.toFixed(1)}%</b>`
+            ? `缓存 <b>${rec.hitPct.toFixed(0)}%</b>`
             : `缓存 <b>0%</b>`;
         const saveHtml = liveSavedRmb >= 0.01
-            ? `<span class="stcr-save">(省 ¥${liveSavedRmb.toFixed(2)})</span>`
+            ? `<span class="stcr-save">省¥${liveSavedRmb.toFixed(2)}</span>`
             : '';
         const shortTagHtml = rec.diag?.shortTag
             ? `<span class="stcr-short-tag ${rec.diag.level === 'mid' ? 'stcr-tag-mid' : ''}">${escapeHtml(rec.diag.shortTag)}</span>`
             : '';
         const thoughtWarn = !isExplicitReasoningModel(rec.model) && rec.thoughtsTokens > Number(settings.thoughtsWarnThreshold || 150);
-        const lockBadge = rec.okLockMode === 'auto_injected' ? ' 🔒' : '';
+        const lockIcon = (rec.okLockMode === 'auto_injected' || rec.okLockMode === 'preset_builtin' || rec.thoughtsTokens <= 10) ? '🔒' : '';
         const thoughtHtml = thoughtWarn
-            ? `<span class="stcr-warn-tag">🔴 隐藏思考 ${rec.thoughtsTokens}</span>`
-            : `<span>思考 ${rec.thoughtsTokens}${lockBadge}</span>`;
-        const overHtml = rec.over200k ? `<span class="stcr-sep">·</span><span class="stcr-warn-tag">🔴 &gt;200K双倍</span>` : '';
+            ? `<span class="stcr-sep">·</span><span class="stcr-warn-tag">🔴思考 ${rec.thoughtsTokens}</span>`
+            : '';
+        const overHtml = rec.over200k ? `<span class="stcr-sep">·</span><span class="stcr-warn-tag">🔴&gt;200K双倍</span>` : '';
         const origPriceHtml = (liveFullRmb > liveRmb + 0.05)
             ? `<span class="stcr-orig-price">¥${liveFullRmb.toFixed(2)}</span>`
             : '';
         const pillPriceText = settings.showUsd
-            ? `¥${liveRmb.toFixed(2)} <span style="opacity:0.75;font-weight:500;">($${liveUsd.toFixed(3)})</span>`
+            ? `¥${liveRmb.toFixed(2)} <span style="opacity:0.68;font-weight:500;font-size:11px;">($${liveUsd.toFixed(2)})</span>`
             : `¥${liveRmb.toFixed(2)}`;
         const timingPillHtml = rec.totalMs > 0
-            ? `<span class="stcr-sep">·</span><span title="首字耗时 / 完整响应耗时">⏱ ${fmtSec(rec.ttftMs)}/${fmtSec(rec.totalMs)}</span>`
-            : '';
+            ? `<span class="stcr-sep">·</span><span style="opacity:0.72;font-size:11px;" title="首字 ${fmtSec(rec.ttftMs)} / 完整 ${fmtSec(rec.totalMs)}">${lockIcon}${fmtSec(rec.totalMs)}</span>`
+            : (lockIcon ? `<span class="stcr-sep">·</span><span style="opacity:0.72;font-size:11px;">${lockIcon}</span>` : '');
         const bt = computeBillableTokens(rec);
         const tokPerSec = rec.totalMs > 0 && bt.visibleOutputTokens > 0
-            ? `（约 ${Math.round(bt.visibleOutputTokens / (rec.totalMs / 1000))} tok/s）`
+            ? ` (${Math.round(bt.visibleOutputTokens / (rec.totalMs / 1000))} tok/s)`
             : '';
-        const timingDetailRow = rec.totalMs > 0
-            ? `<div class="stcr-detail-row"><span class="stcr-detail-label">首字 / 完整耗时</span><span class="stcr-detail-val">${fmtSec(rec.ttftMs)} / ${fmtSec(rec.totalMs)}${tokPerSec}</span></div>`
-            : '';
+        const timingMetaStr = rec.totalMs > 0 ? ` · ⏱ ${fmtSec(rec.ttftMs)}/${fmtSec(rec.totalMs)}${tokPerSec}` : '';
 
         const reasonOk = rec.diag?.code === 'HIT';
         const fixTipHtml = rec.diag?.fixTip
@@ -1328,27 +1337,31 @@
         <div class="stcr-pill-wrap" data-stcr="1">
             <div class="stcr-pill ${levelCls}" title="点击展开详细账单与缓存诊断">
                 <span class="stcr-dot"></span>
-                <span>⚡ ${hitText} ${saveHtml}</span>
-                ${shortTagHtml}
+                <span class="stcr-cost">${pillPriceText}</span>
+                ${origPriceHtml}
+                ${saveHtml}
                 <span class="stcr-sep">·</span>
+                <span>${hitText}</span>
+                ${shortTagHtml}
                 ${thoughtHtml}
                 ${overHtml}
                 ${timingPillHtml}
-                <span class="stcr-sep">·</span>
-                <span>${origPriceHtml}<span class="stcr-cost">${pillPriceText}</span></span>
             </div>
             <div class="stcr-detail">
-                ${buildCostBreakdownHtml(rec, settings)}
-                <div class="stcr-detail-row"><span class="stcr-detail-label">模型 / OK 思考锁</span><span class="stcr-detail-val">${escapeHtml(rec.model)} ｜ ${lockRowText}</span></div>
-                ${timingDetailRow}
-                <div class="stcr-detail-row"><span class="stcr-detail-label">总输入 / 命中缓存</span><span class="stcr-detail-val">${rec.promptTokens.toLocaleString()} / ${rec.cachedTokens.toLocaleString()} (${rec.hitPct.toFixed(1)}%)</span></div>
-                <div class="stcr-detail-row"><span class="stcr-detail-label">未命中普通输入</span><span class="stcr-detail-val">${rec.uncachedTokens.toLocaleString()} tok</span></div>
-                <div class="stcr-detail-row"><span class="stcr-detail-label">正文输出 / 隐藏思考</span><span class="stcr-detail-val">${bt.visibleOutputTokens.toLocaleString()} / ${rec.thoughtsTokens.toLocaleString()} tok</span></div>
-                <div class="stcr-detail-row"><span class="stcr-detail-label">无缓存原价 → 实付</span><span class="stcr-detail-val">¥${liveFullRmb.toFixed(2)} → <b>${fmtRmbUsd(liveUsd, settings, 4)}</b>（省 ${fmtRmbUsd(liveSavedUsd, settings, 3)}）</span></div>
-                <div class="stcr-reason-box ${reasonOk ? 'stcr-reason-ok' : ''}">
-                    <b>${reasonOk ? '✅ 缓存诊断：' : '🔍 失效原因：'}</b>${escapeHtml(rec.diag?.reason || '暂无')}
+                <div class="stcr-reason-box ${reasonOk ? 'stcr-reason-ok' : ''}" style="margin-top:0;margin-bottom:8px;">
+                    <b>${reasonOk ? '✅ ' : '🔍 '}</b>${escapeHtml(rec.diag?.reason || '暂无')}
                     ${fixTipHtml}
                     ${diffHtml}
+                </div>
+                ${buildCostBreakdownHtml(rec, settings)}
+                <div class="stcr-mini-metrics">
+                    <div class="stcr-mm-cell"><div class="stcr-mm-lbl">命中 / 总输入</div><div class="stcr-mm-val">${(rec.cachedTokens/1000).toFixed(1)}k / ${(rec.promptTokens/1000).toFixed(1)}k</div></div>
+                    <div class="stcr-mm-cell"><div class="stcr-mm-lbl">正文输出</div><div class="stcr-mm-val">${bt.visibleOutputTokens.toLocaleString()} tok</div></div>
+                    <div class="stcr-mm-cell"><div class="stcr-mm-lbl">隐藏思考</div><div class="stcr-mm-val ${thoughtWarn ? 'stcr-warn-tag' : ''}">${rec.thoughtsTokens.toLocaleString()} tok (${lockRowText === '未开启' ? '未锁' : '已锁'})</div></div>
+                </div>
+                <div style="font-size:11px;opacity:0.74;margin-top:6px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px;">
+                    <span>${escapeHtml(rec.model)}${timingMetaStr}</span>
+                    <span>原价 ¥${liveFullRmb.toFixed(2)} → <b>${fmtRmbUsd(liveUsd, settings, 3)}</b></span>
                 </div>
                 ${compareHtml}
                 ${alertsHtml}
@@ -1581,63 +1594,167 @@
         try {
             const sheld = document.getElementById('form_sheld') || document.getElementById('send_form');
             const h = sheld ? Math.round(sheld.getBoundingClientRect().height) : 76;
-            const bottomPx = Math.max(76, Math.min(220, h + 16));
+            // Offset above LittleWhiteBox's bottom-right circular widget (~110-150px) so both stay unobstructed
+            const bottomPx = Math.max(158, Math.min(270, h + 96));
             chip.style.bottom = `${bottomPx}px`;
         } catch {}
     }
 
+    function applyTheme(themeKey) {
+        const valid = ['emerald', 'sakura', 'matcha', 'amethyst'];
+        const t = valid.includes(themeKey) ? themeKey : 'emerald';
+        document.body?.setAttribute('data-stcr-theme', t);
+        document.querySelectorAll('.stcr-theme-btn').forEach(btn => {
+            btn.classList.toggle('stcr-active', btn.getAttribute('data-theme') === t);
+        });
+    }
+
+    function hydrateLastTurnFromHistory() {
+        try {
+            const settings = getSettings();
+            let best = null;
+            if (Array.isArray(settings.history) && settings.history.length > 0) {
+                best = settings.history[0];
+            }
+            const chat = getCtx()?.chat;
+            if (Array.isArray(chat)) {
+                for (let i = chat.length - 1; i >= Math.max(0, chat.length - 15); i--) {
+                    const r = chat[i]?.extra?.cacheRadar;
+                    if (r && r.ts && (!best || r.ts > best.ts)) {
+                        best = r;
+                        break;
+                    }
+                }
+            }
+            if (best && best.ts && (!runtime.lastTurnFinishedAt || best.ts > runtime.lastTurnFinishedAt)) {
+                runtime.lastTurnFinishedAt = best.ts;
+                runtime.lastTurnModel = best.model || '';
+                if (!runtime.lastRecord) runtime.lastRecord = best;
+                const p = MODEL_PRICING.find(m => m.match.test(String(best.model || '')));
+                runtime.lastTurnTtlSec = p ? p.defaultTtlSec : 540;
+            }
+        } catch {}
+    }
+
+    function fmtCountdownMMSS(sec) {
+        const s = Math.max(0, Math.floor(sec));
+        const mm = String(Math.floor(s / 60)).padStart(2, '0');
+        const ss = String(s % 60).padStart(2, '0');
+        return `${mm}:${ss}`;
+    }
+
+    function ensureFloatingChipElement() {
+        let chip = document.getElementById('stcr-floating-chip');
+        if (!chip && document.body) {
+            chip = document.createElement('div');
+            chip.id = 'stcr-floating-chip';
+            chip.title = '账单雷达 ST-CacheRadar（点击打开扩展面板）';
+            chip.addEventListener('click', (e) => {
+                const s = getSettings();
+                if (e.target && e.target.closest?.('[data-stcr-close="1"]')) {
+                    e.stopPropagation();
+                    s.showFloatingChip = false;
+                    saveSettings();
+                    const chk = document.getElementById('stcr-opt-chip');
+                    if (chk) chk.checked = false;
+                    updateFloatingChip();
+                    return;
+                }
+                const header = document.querySelector('#stcr-drawer .inline-drawer-toggle');
+                if (header) {
+                    const extBtn = document.getElementById('extensions-settings-button');
+                    if (extBtn && !document.getElementById('extensions_settings')?.offsetParent) {
+                        extBtn.click();
+                    }
+                    setTimeout(() => {
+                        const content = document.querySelector('#stcr-drawer .inline-drawer-content');
+                        if (content && getComputedStyle(content).display === 'none') {
+                            header.click();
+                        }
+                        header.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }, 140);
+                }
+            });
+            document.body.appendChild(chip);
+        }
+        return chip;
+    }
+
     function updateFloatingChip() {
-        const settings = getSettings();
-        const chip = document.getElementById('stcr-floating-chip');
-        if (!chip) return;
+        try {
+            const settings = getSettings();
+            const chip = ensureFloatingChipElement();
+            if (!chip) return;
 
-        if (!settings.enabled || !settings.showFloatingChip || !runtime.lastTurnFinishedAt || !shouldMonitorModel(getActiveModelName(), getActiveSourceName(), settings)) {
-            chip.classList.remove('stcr-visible');
-            return;
+            if (!runtime.lastTurnFinishedAt) {
+                hydrateLastTurnFromHistory();
+            }
+
+            if (!settings.enabled || !settings.showFloatingChip || !shouldMonitorModel(getActiveModelName(), getActiveSourceName(), settings)) {
+                chip.classList.remove('stcr-visible');
+                chip.style.display = 'none';
+                return;
+            }
+
+            positionFloatingChip(chip);
+            chip.classList.add('stcr-visible');
+            chip.style.display = 'inline-flex';
+            chip.style.zIndex = '9990';
+            chip.classList.remove('stcr-warm', 'stcr-cooling', 'stcr-cold');
+
+            if (!runtime.lastTurnFinishedAt) {
+                chip.classList.add('stcr-cold');
+                chip.title = '缓存保活计时器待命 · 发送第 1 楼后自动开始实时倒计时（点击打开面板）';
+                chip.innerHTML = `
+                    <span class="stcr-chip-close" data-stcr-close="1" title="关闭浮标（可在扩展面板重新开启）">×</span>
+                    <div class="stcr-tile-main"><span style="font-size:10px;">⏱</span><span>待暖机</span></div>
+                    <div class="stcr-tile-sub">保活计</div>
+                `;
+                return;
+            }
+
+            const elapsedSec = Math.max(0, Math.floor((Date.now() - runtime.lastTurnFinishedAt) / 1000));
+            const estTtl = settings.stats.observedMinTimeoutMissGapSec > 180
+                ? Math.round(settings.stats.observedMinTimeoutMissGapSec * 0.85)
+                : (runtime.lastTurnTtlSec || 540);
+
+            let dot = '🟢';
+            let mainText = '';
+            let subText = '';
+            const rec = runtime.lastRecord;
+            const hitStr = rec && typeof rec.hitPct === 'number' ? `中${rec.hitPct.toFixed(0)}%` : '温热中';
+
+            if (elapsedSec < estTtl * 0.72) {
+                chip.classList.add('stcr-warm');
+                dot = '🟢';
+                const remainSec = Math.max(1, estTtl - elapsedSec);
+                mainText = fmtCountdownMMSS(remainSec);
+                subText = hitStr;
+                chip.title = `缓存温热倒计时 ${mainText} · 距上楼 ${fmtDuration(elapsedSec)} · ${hitStr}（点击打开面板）`;
+            } else if (elapsedSec < estTtl) {
+                chip.classList.add('stcr-cooling');
+                dot = '🟡';
+                const remainSec = Math.max(0, estTtl - elapsedSec);
+                mainText = fmtCountdownMMSS(remainSec);
+                subText = '快过期!';
+                chip.title = `缓存即将过期（剩 ${mainText}）· 已闲置 ${fmtDuration(elapsedSec)}（点击打开面板）`;
+            } else {
+                chip.classList.add('stcr-cold');
+                dot = '⚪';
+                const mins = Math.max(1, Math.round(elapsedSec / 60));
+                mainText = mins >= 60 ? `${Math.floor(mins / 60)}h+` : `${mins}m`;
+                subText = '需暖机';
+                chip.title = `缓存可能已回收 · 已闲置 ${fmtDuration(elapsedSec)}，下楼将重新暖机（点击打开面板）`;
+            }
+
+            chip.innerHTML = `
+                <span class="stcr-chip-close" data-stcr-close="1" title="关闭浮标（可在扩展面板重新开启）">×</span>
+                <div class="stcr-tile-main"><span style="font-size:9px;">${dot}</span><span>${mainText}</span></div>
+                <div class="stcr-tile-sub">${subText}</div>
+            `;
+        } catch (err) {
+            pushDebugLog('chip_err', err?.message || String(err));
         }
-
-        positionFloatingChip(chip);
-        const elapsedSec = Math.max(0, Math.floor((Date.now() - runtime.lastTurnFinishedAt) / 1000));
-        const estTtl = settings.stats.observedMinTimeoutMissGapSec > 180
-            ? Math.round(settings.stats.observedMinTimeoutMissGapSec * 0.85)
-            : (runtime.lastTurnTtlSec || 540);
-
-        chip.classList.add('stcr-visible');
-        chip.classList.remove('stcr-warm', 'stcr-cooling', 'stcr-cold');
-
-        let dot = '🟢';
-        let mainText = '';
-        let subText = '';
-        const rec = runtime.lastRecord;
-        const hitStr = rec ? `${rec.hitPct.toFixed(0)}%` : '缓存';
-
-        if (elapsedSec < estTtl * 0.7) {
-            chip.classList.add('stcr-warm');
-            dot = '🟢';
-            const leftMin = Math.max(1, Math.ceil((estTtl - elapsedSec) / 60));
-            mainText = `${leftMin}m`;
-            subText = hitStr;
-            chip.title = `缓存温热 · 距上楼 ${fmtDuration(elapsedSec)}（约剩 ${leftMin} 分）· 上楼命中 ${hitStr}（点击打开面板）`;
-        } else if (elapsedSec < estTtl * 1.15) {
-            chip.classList.add('stcr-cooling');
-            dot = '🟡';
-            mainText = `${Math.max(1, Math.round(elapsedSec / 60))}m`;
-            subText = '将过期';
-            chip.title = `缓存临近过期 · 已闲置 ${fmtDuration(elapsedSec)}（点击打开面板）`;
-        } else {
-            chip.classList.add('stcr-cold');
-            dot = '⚪';
-            const mins = Math.max(1, Math.round(elapsedSec / 60));
-            mainText = mins >= 60 ? `${Math.floor(mins / 60)}h` : `${mins}m`;
-            subText = '已清';
-            chip.title = `缓存可能已清 · 已闲置 ${fmtDuration(elapsedSec)}（点击打开面板）`;
-        }
-
-        chip.innerHTML = `
-            <span class="stcr-chip-close" data-stcr-close="1" title="关闭浮标（可在扩展面板重新开启）">×</span>
-            <div class="stcr-tile-main"><span style="font-size:10px;">${dot}</span><span>${mainText}</span></div>
-            <div class="stcr-tile-sub">${subText}</div>
-        `;
     }
 
     function updateDashboardUI() {
@@ -1650,6 +1767,9 @@
         const elTotalSave = document.getElementById('stcr-kpi-total-save');
         const elHitRate = document.getElementById('stcr-kpi-hit-rate');
         const elHealth = document.getElementById('stcr-health-strip');
+        const elBalCard = document.getElementById('stcr-balance-card');
+        const elBalVal = document.getElementById('stcr-bal-val');
+        const elBalSub = document.getElementById('stcr-bal-sub');
         const elStreamWarn = document.getElementById('stcr-stream-warn');
         const elWarmth = document.getElementById('stcr-warmth-status');
         const elLockCard = document.getElementById('stcr-lock-card');
@@ -1663,6 +1783,22 @@
         if (elHitRate) {
             const pct = st.totalTurns > 0 ? ((st.totalHitTurns / st.totalTurns) * 100).toFixed(0) : '0';
             elHitRate.textContent = `${pct}% (${st.totalHitTurns}/${st.totalTurns})`;
+        }
+
+        if (elBalCard && elBalVal && elBalSub) {
+            if (settings.balanceEnabled && typeof settings.balanceUsd === 'number' && Number.isFinite(settings.balanceUsd)) {
+                const rem = settings.balanceUsd;
+                const spent = typeof settings.balanceInitUsd === 'number' ? Math.max(0, settings.balanceInitUsd - rem) : 0;
+                const rmb = rem * Number(settings.usdToRmb || 6.68);
+                elBalVal.textContent = `$${rem.toFixed(3)} (¥${rmb.toFixed(2)})`;
+                elBalSub.textContent = `自 $${Number(settings.balanceInitUsd || rem).toFixed(2)} 起已扣 $${spent.toFixed(3)}`;
+                elBalCard.classList.toggle('stcr-bal-low', rem < 1.0 && rem >= 0.3);
+                elBalCard.classList.toggle('stcr-bal-crit', rem < 0.3);
+            } else {
+                elBalVal.textContent = '未设置';
+                elBalSub.textContent = '填入当前 API 余额 ($) 后每楼自动精准倒扣';
+                elBalCard.classList.remove('stcr-bal-low', 'stcr-bal-crit');
+            }
         }
 
         if (elHealth) {
@@ -2161,38 +2297,7 @@
     }
 
     function mountUI() {
-        if (!document.getElementById('stcr-floating-chip')) {
-            const chip = document.createElement('div');
-            chip.id = 'stcr-floating-chip';
-            chip.title = '账单雷达 ST-CacheRadar（点击打开扩展面板）';
-            chip.addEventListener('click', (e) => {
-                const s = getSettings();
-                if (e.target && e.target.closest?.('[data-stcr-close="1"]')) {
-                    e.stopPropagation();
-                    s.showFloatingChip = false;
-                    saveSettings();
-                    const chk = document.getElementById('stcr-opt-chip');
-                    if (chk) chk.checked = false;
-                    updateFloatingChip();
-                    return;
-                }
-                const header = document.querySelector('#stcr-drawer .inline-drawer-toggle');
-                if (header) {
-                    const extBtn = document.getElementById('extensions-settings-button');
-                    if (extBtn && !document.getElementById('extensions_settings')?.offsetParent) {
-                        extBtn.click();
-                    }
-                    setTimeout(() => {
-                        const content = document.querySelector('#stcr-drawer .inline-drawer-content');
-                        if (content && getComputedStyle(content).display === 'none') {
-                            header.click();
-                        }
-                        header.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }, 140);
-                }
-            });
-            document.body.appendChild(chip);
-        }
+        ensureFloatingChipElement();
 
         const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
         if (!container || document.getElementById('stcr-drawer')) return;
@@ -2205,86 +2310,156 @@
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content stcr-panel">
-                <div class="stcr-stream-warn" id="stcr-stream-warn" style="display:none;"></div>
-                <div class="stcr-kpi-grid">
-                    <div class="stcr-kpi"><div class="stcr-kpi-label">今日估算花费</div><div class="stcr-kpi-val stcr-gold" id="stcr-kpi-today-cost">¥0.00</div></div>
-                    <div class="stcr-kpi"><div class="stcr-kpi-label">今日缓存已省</div><div class="stcr-kpi-val stcr-green" id="stcr-kpi-today-save">¥0.00</div></div>
-                    <div class="stcr-kpi"><div class="stcr-kpi-label">累计缓存省钱</div><div class="stcr-kpi-val stcr-green" id="stcr-kpi-total-save">¥0.00</div></div>
-                    <div class="stcr-kpi"><div class="stcr-kpi-label">有效命中轮次</div><div class="stcr-kpi-val" id="stcr-kpi-hit-rate">0%</div></div>
+                <div class="stcr-theme-bar">
+                    <span class="stcr-theme-lbl">🎨 皮肤</span>
+                    <div class="stcr-theme-pills">
+                        <button type="button" class="stcr-theme-btn ${(settings.theme || 'emerald') === 'emerald' ? 'stcr-active' : ''}" data-theme="emerald">🌙 极夜</button>
+                        <button type="button" class="stcr-theme-btn ${settings.theme === 'sakura' ? 'stcr-active' : ''}" data-theme="sakura">🌸 樱粉</button>
+                        <button type="button" class="stcr-theme-btn ${settings.theme === 'matcha' ? 'stcr-active' : ''}" data-theme="matcha">🍵 抹茶</button>
+                        <button type="button" class="stcr-theme-btn ${settings.theme === 'amethyst' ? 'stcr-active' : ''}" data-theme="amethyst">🔮 微醺紫</button>
+                    </div>
                 </div>
+                <div class="stcr-stream-warn" id="stcr-stream-warn" style="display:none;"></div>
+
+                <!-- 1. Primary Hero Focus Card: Today's Spend vs Saved + Live Keepalive Strip -->
+                <div class="stcr-focus-hero">
+                    <div class="stcr-kpi-grid" style="margin-bottom:6px;">
+                        <div class="stcr-kpi stcr-kpi-main"><div class="stcr-kpi-label">今日估算实付</div><div class="stcr-kpi-val stcr-gold" style="font-size:18px;" id="stcr-kpi-today-cost">¥0.00</div></div>
+                        <div class="stcr-kpi stcr-kpi-main"><div class="stcr-kpi-label">今日缓存已省</div><div class="stcr-kpi-val stcr-green" style="font-size:18px;" id="stcr-kpi-today-save">¥0.00</div></div>
+                    </div>
+                    <div class="stcr-sub-kpis">
+                        <span>有效命中：<b id="stcr-kpi-hit-rate">0%</b></span>
+                        <span>累计已省：<b class="stcr-green" id="stcr-kpi-total-save">¥0.00</b></span>
+                    </div>
+                </div>
+
                 <div class="stcr-health-strip" id="stcr-health-strip"></div>
+                <div class="stcr-warmth-bar" id="stcr-warmth-status">⏱ 缓存保活监测：尚未发消息</div>
+
                 <div class="stcr-lock-card ${settings.autoOkLock ? '' : 'stcr-lock-off'}" id="stcr-lock-card">
                     <div>
-                        <div><b>🔒 自动加 Gemini 4「OK」省思考锁</b><span id="stcr-oklock-state" class="stcr-auto-badge stcr-badge-off">○ 已关闭</span></div>
-                        <div style="opacity:0.75;font-size:11px;">按模型自动启停 · 切其他模型自动待机不注入 · 不改原预设</div>
+                        <div><b>🔒 跟随 Gemini 4 自动加「OK」思考锁</b><span id="stcr-oklock-state" class="stcr-auto-badge stcr-badge-off">○ 已关闭</span></div>
+                        <div style="opacity:0.75;font-size:11px;">仅 G4 主对话锁 2 tok · 切其他模型自动静默 · 不改原预设</div>
                     </div>
                     <input type="checkbox" id="stcr-opt-oklock" ${settings.autoOkLock ? 'checked' : ''} />
                 </div>
-                <div class="stcr-compare-card" id="stcr-compare-card" style="display:none;"></div>
+
                 <div class="stcr-last-diag" id="stcr-last-diag"></div>
-                <div class="stcr-warmth-bar" id="stcr-warmth-status">⏱ 缓存保活监测：尚未发消息</div>
-                <div class="stcr-actions">
-                    <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-adv">📊 高级拆分视图</button>
-                    <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-audit">🩺 一键体检当前预设</button>
-                    <button type="button" class="stcr-btn" id="stcr-btn-copy">📋 复制省钱对比战报</button>
-                    <button type="button" class="stcr-btn" id="stcr-btn-logs">🪵 排障日志</button>
-                    <button type="button" class="stcr-btn" id="stcr-btn-reset">🗑 清零统计</button>
+
+                <!-- 2. High-Frequency Primary Actions -->
+                <div class="stcr-actions" style="margin-bottom:8px;">
+                    <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-adv" style="flex:1;">📊 逐楼费用拆分图</button>
+                    <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-audit" style="flex:1;">🩺 体检当前预设</button>
                 </div>
                 <div class="stcr-audit-box" id="stcr-audit-box"></div>
-                <div class="stcr-log-box" id="stcr-log-box">
-                    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-                        <b>🪵 最近运行日志（已脱敏，不含聊天内容/密钥）</b>
-                        <span style="display:inline-flex;gap:5px;">
-                            <button type="button" class="stcr-btn" id="stcr-btn-copy-logs" style="padding:3px 8px;font-size:11px;">📋 一键复制日志</button>
-                            <button type="button" class="stcr-btn" id="stcr-btn-refresh-logs" style="padding:3px 8px;font-size:11px;">刷新</button>
-                        </span>
-                    </div>
-                    <pre class="stcr-log-pre" id="stcr-log-pre"></pre>
-                </div>
 
-                <div class="stcr-setting-row">
-                    <label for="stcr-opt-enabled">启用账单雷达监控</label>
-                    <input type="checkbox" id="stcr-opt-enabled" ${settings.enabled ? 'checked' : ''} />
-                </div>
-                <div class="stcr-setting-row">
-                    <label for="stcr-opt-gemini-only" title="开启后仅在使用 Gemini 模型时监控和显示浮标，切到 Claude/DeepSeek/OpenAI 自动静默">仅对 Gemini 模型启用（切其他模型自动静默）</label>
-                    <input type="checkbox" id="stcr-opt-gemini-only" ${settings.geminiOnlyMode ? 'checked' : ''} />
-                </div>
-                <div class="stcr-setting-row">
-                    <label for="stcr-opt-pill">每条 AI 回复下方显示账单胶囊</label>
-                    <input type="checkbox" id="stcr-opt-pill" ${settings.showMessagePill ? 'checked' : ''} />
-                </div>
-                <div class="stcr-setting-row">
-                    <label for="stcr-opt-chip">显示角落「缓存保活倒计时」浮标</label>
-                    <input type="checkbox" id="stcr-opt-chip" ${settings.showFloatingChip ? 'checked' : ''} />
-                </div>
-                <div class="stcr-setting-row">
-                    <label for="stcr-opt-toast">隐藏思考偷跑 / 超200K 弹窗警报</label>
-                    <input type="checkbox" id="stcr-opt-toast" ${settings.showAlertToast ? 'checked' : ''} />
-                </div>
-                <div class="stcr-setting-row">
-                    <label for="stcr-opt-usd">人民币旁边同时显示美元（$）</label>
-                    <input type="checkbox" id="stcr-opt-usd" ${settings.showUsd ? 'checked' : ''} />
-                </div>
-                <div class="stcr-setting-row">
-                    <label for="stcr-opt-snippet" title="开启后复制的 AI 排障诊断包会附带 ~60 字差异原文，默认关闭防泄露隐私">排障诊断包附带差异原文片段（默认关）</label>
-                    <input type="checkbox" id="stcr-opt-snippet" ${settings.includeDebugSnippet ? 'checked' : ''} />
-                </div>
-                <div class="stcr-setting-row">
-                    <label for="stcr-opt-rate">汇率（USD → RMB）</label>
-                    <input type="number" step="0.05" min="1" max="20" id="stcr-opt-rate" value="${settings.usdToRmb}" />
-                </div>
-                <div class="stcr-setting-row">
-                    <label for="stcr-opt-mult" title="按当前 API 渠道独立记忆：官 API 保持 1.0，中转站渠道可单独设为 0.5 或 0.2">当前渠道价格倍率（官 API 为 1.0）</label>
-                    <input type="number" step="0.05" min="0.05" max="10" id="stcr-opt-mult" value="${getEffectiveMultiplier(getActiveSourceName(), settings)}" />
-                </div>
-                <div id="stcr-model-rate-info" style="font-size:11px;opacity:0.72;margin-top:4px;line-height:1.45;"></div>
+                <!-- 3. Collapsible Secondary Tools, Balance & Preferences (Zero visual clutter!) -->
+                <details class="stcr-more-fold" ${settings.balanceEnabled ? 'open' : ''}>
+                    <summary class="stcr-more-summary">⚙️ 余额校准 · 对比战报 · 排障日志 · 更多设置</summary>
+                    <div class="stcr-more-body">
+                        <div class="stcr-balance-card" id="stcr-balance-card" style="margin-top:8px;">
+                            <div class="stcr-bal-top">
+                                <span><b>💳 预付余额倒扣</b></span>
+                                <span class="stcr-bal-val" id="stcr-bal-val">未设置</span>
+                            </div>
+                            <div style="font-size:11px;opacity:0.78;margin-top:2px;" id="stcr-bal-sub">填入当前 API 余额 ($) 后每楼自动精准倒扣</div>
+                            <div class="stcr-bal-controls">
+                                <input type="number" step="0.01" min="0" id="stcr-bal-input" placeholder="如 4.76" value="${settings.balanceEnabled && typeof settings.balanceUsd === 'number' ? settings.balanceUsd.toFixed(2) : ''}" />
+                                <button type="button" class="stcr-btn stcr-btn-primary" id="stcr-btn-bal-set" style="padding:3px 9px;font-size:11.5px;">校准余额 ($)</button>
+                                <button type="button" class="stcr-btn" id="stcr-btn-bal-clear" style="padding:3px 8px;font-size:11.5px;">清除</button>
+                            </div>
+                        </div>
+
+                        <div class="stcr-compare-card" id="stcr-compare-card" style="display:none;"></div>
+
+                        <div class="stcr-actions" style="margin-bottom:8px;">
+                            <button type="button" class="stcr-btn" id="stcr-btn-copy">📋 复制省钱战报</button>
+                            <button type="button" class="stcr-btn" id="stcr-btn-logs">🪵 排障日志</button>
+                            <button type="button" class="stcr-btn" id="stcr-btn-reset">🗑 清零统计</button>
+                        </div>
+
+                        <div class="stcr-log-box" id="stcr-log-box">
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                                <b>🪵 最近运行日志（已脱敏，不含聊天内容/密钥）</b>
+                                <span style="display:inline-flex;gap:5px;">
+                                    <button type="button" class="stcr-btn" id="stcr-btn-copy-logs" style="padding:3px 8px;font-size:11px;">📋 一键复制日志</button>
+                                    <button type="button" class="stcr-btn" id="stcr-btn-refresh-logs" style="padding:3px 8px;font-size:11px;">刷新</button>
+                                </span>
+                            </div>
+                            <pre class="stcr-log-pre" id="stcr-log-pre"></pre>
+                        </div>
+
+                        <div class="stcr-setting-row">
+                            <label for="stcr-opt-enabled">启用账单雷达监控</label>
+                            <input type="checkbox" id="stcr-opt-enabled" ${settings.enabled ? 'checked' : ''} />
+                        </div>
+                        <div class="stcr-setting-row">
+                            <label for="stcr-opt-gemini-only" title="开启后仅在使用 Gemini 模型时监控和显示浮标，切到 Claude/DeepSeek/OpenAI 自动静默">仅对 Gemini 模型启用（切其他模型自动静默）</label>
+                            <input type="checkbox" id="stcr-opt-gemini-only" ${settings.geminiOnlyMode ? 'checked' : ''} />
+                        </div>
+                        <div class="stcr-setting-row">
+                            <label for="stcr-opt-pill">每条 AI 回复下方显示账单胶囊</label>
+                            <input type="checkbox" id="stcr-opt-pill" ${settings.showMessagePill ? 'checked' : ''} />
+                        </div>
+                        <div class="stcr-setting-row">
+                            <label for="stcr-opt-chip">显示角落「缓存保活倒计时」浮标</label>
+                            <input type="checkbox" id="stcr-opt-chip" ${settings.showFloatingChip ? 'checked' : ''} />
+                        </div>
+                        <div class="stcr-setting-row">
+                            <label for="stcr-opt-toast">隐藏思考偷跑 / 超200K 弹窗警报</label>
+                            <input type="checkbox" id="stcr-opt-toast" ${settings.showAlertToast ? 'checked' : ''} />
+                        </div>
+                        <div class="stcr-setting-row">
+                            <label for="stcr-opt-usd">人民币旁边同时显示美元（$）</label>
+                            <input type="checkbox" id="stcr-opt-usd" ${settings.showUsd ? 'checked' : ''} />
+                        </div>
+                        <div class="stcr-setting-row">
+                            <label for="stcr-opt-snippet" title="开启后复制的 AI 排障诊断包会附带 ~60 字差异原文，默认关闭防泄露隐私">排障诊断包附带差异原文片段（默认关）</label>
+                            <input type="checkbox" id="stcr-opt-snippet" ${settings.includeDebugSnippet ? 'checked' : ''} />
+                        </div>
+                        <div class="stcr-setting-row">
+                            <label for="stcr-opt-rate">汇率（USD → RMB）</label>
+                            <input type="number" step="0.05" min="1" max="20" id="stcr-opt-rate" value="${settings.usdToRmb}" />
+                        </div>
+                        <div class="stcr-setting-row">
+                            <label for="stcr-opt-mult" title="按当前 API 渠道独立记忆：官 API 保持 1.0，中转站渠道可单独设为 0.5 或 0.2">当前渠道价格倍率（官 API 为 1.0）</label>
+                            <input type="number" step="0.05" min="0.05" max="10" id="stcr-opt-mult" value="${getEffectiveMultiplier(getActiveSourceName(), settings)}" />
+                        </div>
+                        <div id="stcr-model-rate-info" style="font-size:11px;opacity:0.72;margin-top:4px;line-height:1.45;"></div>
+                    </div>
+                </details>
                 <div class="stcr-footer-brand">ST-CacheRadar v${VERSION} · Gemini 专精版 · ${AUTHOR}</div>
             </div>
         </div>`;
 
         jQuery(container).append(html);
 
+        document.getElementById('stcr-btn-bal-set')?.addEventListener('click', () => {
+            const inp = document.getElementById('stcr-bal-input');
+            const v = parseFloat(inp?.value);
+            if (!Number.isNaN(v) && v >= 0) {
+                const s = getSettings();
+                s.balanceEnabled = true;
+                s.balanceUsd = Number(v.toFixed(6));
+                s.balanceInitUsd = Number(v.toFixed(6));
+                s.balanceUpdatedAt = Date.now();
+                saveSettings();
+                updateDashboardUI();
+                pushDebugLog('balance_set', `calibrated=$${v.toFixed(2)}`);
+                if (typeof toastr !== 'undefined') toastr.success(`已校准预付余额：$${v.toFixed(2)}，后续每楼自动精准倒扣`, '账单雷达');
+            }
+        });
+        document.getElementById('stcr-btn-bal-clear')?.addEventListener('click', () => {
+            const s = getSettings();
+            s.balanceEnabled = false;
+            s.balanceUsd = null;
+            s.balanceInitUsd = null;
+            s.balanceUpdatedAt = 0;
+            const inp = document.getElementById('stcr-bal-input');
+            if (inp) inp.value = '';
+            saveSettings();
+            updateDashboardUI();
+        });
         document.getElementById('stcr-opt-oklock')?.addEventListener('change', (e) => {
             getSettings().autoOkLock = e.target.checked;
             saveSettings();
@@ -2601,10 +2776,11 @@
             });
         }
 
-        if (eventTypes.CHAT_CHANGED) {
+            if (eventTypes.CHAT_CHANGED) {
             eventSource.on(eventTypes.CHAT_CHANGED, () => {
                 runtime.pendingAttachRecord = null;
                 setTimeout(() => {
+                    hydrateLastTurnFromHistory();
                     renderAllSavedPillsInChat();
                     updateDashboardUI();
                     updateFloatingChip();
@@ -2639,14 +2815,41 @@
     jQuery(() => {
         try {
             installFetchInterceptor();
+            hydrateLastTurnFromHistory();
             mountUI();
+            applyTheme(getSettings().theme || 'emerald');
+            document.querySelectorAll('.stcr-theme-btn').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const t = btn.getAttribute('data-theme') || 'emerald';
+                    getSettings().theme = t;
+                    saveSettings();
+                    applyTheme(t);
+                });
+            });
             bindEvents();
-            setTimeout(() => renderAllSavedPillsInChat(), 800);
+            updateDashboardUI();
+            updateFloatingChip();
+            setTimeout(() => {
+                hydrateLastTurnFromHistory();
+                renderAllSavedPillsInChat();
+                updateDashboardUI();
+                updateFloatingChip();
+            }, 800);
             if (!runtime.timerId) {
+                let tickCount = 0;
                 runtime.timerId = setInterval(() => {
-                    updateFloatingChip();
-                    updateDashboardUI();
-                }, 15000);
+                    tickCount++;
+                    const s = getSettings();
+                    const elapsed = runtime.lastTurnFinishedAt ? (Date.now() - runtime.lastTurnFinishedAt) / 1000 : 999999;
+                    if (s.enabled && s.showFloatingChip && elapsed < 900) {
+                        updateFloatingChip();
+                    } else if (tickCount % 15 === 0) {
+                        updateFloatingChip();
+                    }
+                    if (tickCount % 15 === 0) {
+                        updateDashboardUI();
+                    }
+                }, 1000);
             }
             pushDebugLog('init', `v${VERSION} ready | src=${getActiveSourceName()} model=${getActiveModelName() || '?'}`);
             console.info(`[ST-CacheRadar] v${VERSION} loaded (by ${AUTHOR})`);

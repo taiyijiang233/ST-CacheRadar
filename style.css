@@ -1,4 +1,4 @@
-/* 账单雷达 ST-CacheRadar v1.6.2 */
+/* 账单雷达 ST-CacheRadar v1.7.0 */
 
 .stcr-pill-wrap {
     margin-top: 8px;
@@ -254,7 +254,7 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    width: 56px;
+    width: 64px;
     min-height: 52px;
     padding: 5px 4px;
     border-radius: 12px;
@@ -344,6 +344,57 @@
 
 .stcr-kpi-val.stcr-green { color: #34d399; }
 .stcr-kpi-val.stcr-gold  { color: #fbbf24; }
+
+/* Prepaid Balance Countdown Card */
+.stcr-balance-card {
+    padding: 8px 10px;
+    border-radius: 8px;
+    margin-bottom: 10px;
+    background: rgba(59, 130, 246, 0.08);
+    border: 1px solid rgba(147, 197, 253, 0.28);
+    font-size: 12px;
+}
+
+.stcr-balance-card.stcr-bal-low {
+    background: rgba(251, 191, 36, 0.12);
+    border-color: rgba(251, 191, 36, 0.42);
+}
+
+.stcr-balance-card.stcr-bal-crit {
+    background: rgba(248, 113, 113, 0.14);
+    border-color: rgba(248, 113, 113, 0.48);
+}
+
+.stcr-bal-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.stcr-bal-val {
+    font-size: 14px;
+    font-weight: 800;
+    color: #93c5fd;
+}
+
+.stcr-bal-low .stcr-bal-val { color: #fde68a; }
+.stcr-bal-crit .stcr-bal-val { color: #fca5a5; }
+
+.stcr-bal-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.stcr-bal-controls input {
+    width: 86px;
+    padding: 3px 6px;
+    border-radius: 5px;
+    font-size: 12px;
+}
 
 /* Recent 10-turn Cache Health Strip */
 .stcr-health-strip {
@@ -926,4 +977,263 @@
     .stcr-adv-row { grid-template-columns: 116px 1fr 94px; gap: 6px; font-size: 11px; }
     .stcr-adv-toplbl { display: none; }
     .stcr-adv-xlbl { font-size: 8px; }
+}
+
+/* ==========================================================================
+   v1.7.0 Theme Switcher Bar & 4 Curated Skins (emerald / sakura / matcha / amethyst)
+   ========================================================================== */
+.stcr-theme-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    margin-bottom: 9px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    flex-wrap: wrap;
+}
+.stcr-focus-hero {
+    margin-bottom: 8px;
+}
+.stcr-sub-kpis {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11.5px;
+    opacity: 0.85;
+    padding: 4px 10px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.stcr-mini-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    margin-top: 8px;
+}
+.stcr-mm-cell {
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+}
+.stcr-mm-lbl {
+    font-size: 10.5px;
+    opacity: 0.68;
+}
+.stcr-mm-val {
+    font-size: 12px;
+    font-weight: 700;
+    margin-top: 1px;
+}
+body[data-stcr-theme="sakura"] .stcr-mm-cell,
+body[data-stcr-theme="sakura"] .stcr-sub-kpis,
+body[data-stcr-theme="matcha"] .stcr-mm-cell,
+body[data-stcr-theme="matcha"] .stcr-sub-kpis {
+    background: #ffffff;
+    border-color: rgba(0, 0, 0, 0.08);
+}
+.stcr-more-fold {
+    margin-top: 4px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(255, 255, 255, 0.025);
+    padding: 6px 9px;
+}
+body[data-stcr-theme="sakura"] .stcr-more-fold,
+body[data-stcr-theme="matcha"] .stcr-more-fold {
+    background: rgba(255, 255, 255, 0.72);
+    border-color: rgba(0, 0, 0, 0.09);
+}
+.stcr-more-summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 700;
+    opacity: 0.86;
+    user-select: none;
+    padding: 2px 0;
+}
+.stcr-more-body {
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed rgba(255, 255, 255, 0.10);
+}
+.stcr-theme-lbl {
+    font-size: 11.5px;
+    font-weight: 700;
+    opacity: 0.88;
+}
+.stcr-theme-pills {
+    display: inline-flex;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+.stcr-theme-btn {
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.05);
+    color: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+.stcr-theme-btn.stcr-active {
+    background: #10b981;
+    border-color: #34d399;
+    color: #061811;
+    font-weight: 700;
+}
+
+/* 🌸 Skin 2: Sakura Milk Jelly (樱花奶冻 · 少女甜粉手账风) */
+body[data-stcr-theme="sakura"] .stcr-pill {
+    background: rgba(255, 244, 248, 0.93);
+    border: 1.5px solid #f7a8c4;
+    color: #4a192c;
+    box-shadow: 0 3px 10px rgba(225, 85, 132, 0.12);
+}
+body[data-stcr-theme="sakura"] .stcr-pill.stcr-good {
+    background: linear-gradient(90deg, rgba(255, 240, 246, 0.95), rgba(242, 252, 247, 0.95));
+    border-color: #f48fb1;
+}
+body[data-stcr-theme="sakura"] .stcr-pill.stcr-mid {
+    background: rgba(255, 246, 235, 0.95);
+    border-color: #f5b971;
+}
+body[data-stcr-theme="sakura"] .stcr-pill.stcr-bad {
+    background: rgba(255, 235, 240, 0.96);
+    border-color: #f43f5e;
+}
+body[data-stcr-theme="sakura"] .stcr-save { color: #0b8457; font-weight: 800; }
+body[data-stcr-theme="sakura"] .stcr-cost { color: #d81b5a; font-weight: 800; }
+body[data-stcr-theme="sakura"] .stcr-warn-tag { color: #be123c; }
+body[data-stcr-theme="sakura"] .stcr-short-tag { background: #ffe0ea; color: #be123c; }
+body[data-stcr-theme="sakura"] .stcr-detail {
+    background: rgba(255, 250, 252, 0.97);
+    border: 1.5px solid #f7b5cc;
+    color: #3d1a28;
+    box-shadow: 0 8px 22px rgba(214, 84, 128, 0.14);
+}
+body[data-stcr-theme="sakura"] .stcr-detail-row { border-bottom-color: rgba(232, 114, 152, 0.18); }
+body[data-stcr-theme="sakura"] .stcr-detail-label { color: #8c4a63; }
+body[data-stcr-theme="sakura"] #stcr-floating-chip {
+    background: rgba(255, 242, 247, 0.94);
+    border: 1.5px solid #f48fb1;
+    color: #4a192c;
+    box-shadow: 0 4px 14px rgba(225, 85, 132, 0.20);
+}
+body[data-stcr-theme="sakura"] #stcr-floating-chip .stcr-chip-close {
+    background: #ffe0eb;
+    border-color: #f48fb1;
+    color: #9f1239;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-panel {
+    background: rgba(255, 245, 249, 0.94);
+    color: #3d1a28;
+    border-radius: 12px;
+    padding: 10px 8px;
+    border: 1.5px solid #f7b7cd;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-kpi,
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-health-strip,
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-theme-bar {
+    background: #ffffff;
+    border-color: #f7c2d4;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-kpi-val.stcr-green { color: #0b8457; }
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-kpi-val.stcr-gold  { color: #d81b5a; }
+body[data-stcr-theme="sakura"] .stcr-theme-btn.stcr-active {
+    background: #e11d59;
+    border-color: #e11d59;
+    color: #ffffff;
+}
+body[data-stcr-theme="sakura"] #stcr-drawer .stcr-btn-primary {
+    background: linear-gradient(90deg, #e11d59, #f05282);
+    border-color: #e11d59;
+    color: #ffffff;
+}
+
+/* 🍵 Skin 3: Sea-Salt Matcha Cream (海盐抹茶 · 奶油森林护眼风) */
+body[data-stcr-theme="matcha"] .stcr-pill {
+    background: rgba(247, 252, 248, 0.94);
+    border: 1.5px solid #95d5b2;
+    color: #1b3a2b;
+    box-shadow: 0 3px 10px rgba(45, 106, 79, 0.10);
+}
+body[data-stcr-theme="matcha"] .stcr-pill.stcr-good {
+    background: rgba(236, 250, 242, 0.96);
+    border-color: #52b788;
+}
+body[data-stcr-theme="matcha"] .stcr-save { color: #1b7a4e; font-weight: 800; }
+body[data-stcr-theme="matcha"] .stcr-cost { color: #b45309; font-weight: 800; }
+body[data-stcr-theme="matcha"] .stcr-detail {
+    background: rgba(250, 253, 250, 0.97);
+    border: 1.5px solid #a7DFC2;
+    color: #1c3829;
+}
+body[data-stcr-theme="matcha"] .stcr-detail-row { border-bottom-color: rgba(82, 183, 136, 0.2); }
+body[data-stcr-theme="matcha"] .stcr-detail-label { color: #4a7860; }
+body[data-stcr-theme="matcha"] #stcr-floating-chip {
+    background: rgba(242, 251, 246, 0.95);
+    border: 1.5px solid #52b788;
+    color: #1b3a2b;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-panel {
+    background: rgba(246, 251, 247, 0.95);
+    color: #1b3a2b;
+    border-radius: 12px;
+    padding: 10px 8px;
+    border: 1.5px solid #a7dfc2;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-kpi,
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-health-strip,
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-theme-bar {
+    background: #ffffff;
+    border-color: #ccead9;
+}
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-kpi-val.stcr-green { color: #157a54; }
+body[data-stcr-theme="matcha"] #stcr-drawer .stcr-kpi-val.stcr-gold  { color: #b45309; }
+body[data-stcr-theme="matcha"] .stcr-theme-btn.stcr-active {
+    background: #2d8a61;
+    border-color: #2d8a61;
+    color: #ffffff;
+}
+
+/* 🔮 Skin 4: Tipsy Amethyst Tavern (微醺紫晶 · 夜色酒馆香槟风) */
+body[data-stcr-theme="amethyst"] .stcr-pill {
+    background: rgba(34, 23, 52, 0.86);
+    border: 1px solid rgba(196, 161, 255, 0.45);
+    color: #f3ecff;
+    box-shadow: 0 3px 12px rgba(88, 28, 135, 0.25);
+}
+body[data-stcr-theme="amethyst"] .stcr-pill.stcr-good {
+    background: linear-gradient(90deg, rgba(43, 27, 68, 0.90), rgba(28, 45, 58, 0.88));
+    border-color: rgba(192, 132, 252, 0.60);
+}
+body[data-stcr-theme="amethyst"] .stcr-save { color: #7bf1be; font-weight: 700; }
+body[data-stcr-theme="amethyst"] .stcr-cost { color: #fde68a; font-weight: 800; }
+body[data-stcr-theme="amethyst"] .stcr-detail {
+    background: rgba(28, 19, 44, 0.95);
+    border: 1px solid rgba(192, 132, 252, 0.35);
+    color: #efe7ff;
+}
+body[data-stcr-theme="amethyst"] #stcr-floating-chip {
+    background: rgba(36, 22, 56, 0.90);
+    border: 1.5px solid rgba(192, 132, 252, 0.60);
+    color: #f5edff;
+}
+body[data-stcr-theme="amethyst"] #stcr-drawer .stcr-panel {
+    background: rgba(32, 20, 49, 0.82);
+    border-radius: 12px;
+    padding: 10px 8px;
+    border: 1px solid rgba(192, 132, 252, 0.30);
+}
+body[data-stcr-theme="amethyst"] .stcr-theme-btn.stcr-active {
+    background: #a855f7;
+    border-color: #c084fc;
+    color: #ffffff;
 }
