@@ -1,5 +1,5 @@
 /**
- * 账单雷达 ST-CacheRadar v1.9.0
+ * 账单雷达 ST-CacheRadar v1.9.1
  * Author: 太一
  *
  * Pure frontend SillyTavern extension (Gemini 4 specialized, multi-provider compatible):
@@ -16,20 +16,20 @@
     'use strict';
 
     const EXT_KEY = 'ST_CacheRadar';
-    const VERSION = '1.9.0';
+    const VERSION = '1.9.1';
     const AUTHOR = '太一';
     const OK_LOCK_REGEX = /single (?:brief check|token)\s*\("OK"\)|immediately.*?"OK"|end native\/internal thinking immediately/i;
     const OK_LOCK_TEXT = '\n\n[Internal Thinking Limit]\n- End native/internal thinking IMMEDIATELY after a single brief check ("OK").\n- If the active preset specifies a visible thinking/scratchpad tag, put all planning there; otherwise begin the reply directly without lengthy hidden reasoning.';
 
     // Reference pricing table ($ per 1M tokens) — relays can adjust via priceMultiplier
     const MODEL_PRICING = [
-        { match: /gemini[-_]?4[-_]?argon|gemini[-_]?4[-_]?carbon/i, inRate: 4.0, cacheRate: 0.20, outRate: 20.0, over200kMult: 2, defaultTtlSec: 540, label: 'Gemini 4 Argon' },
-        { match: /gemini[-_]?4[-_]?neon/i, inRate: 3.0, cacheRate: 0.15, outRate: 15.0, over200kMult: 1, defaultTtlSec: 540, label: 'Gemini 4 Neon' },
-        { match: /gemini[-_]?4[-_]?hydrogen/i, inRate: 1.5, cacheRate: 0.075, outRate: 7.5, over200kMult: 1, defaultTtlSec: 540, label: 'Gemini 4 Hydrogen' },
-        { match: /gemini-3\.5-flash-lite|gemini-3\.1-flash-lite|gemini-2\.5-flash-lite/i, inRate: 0.10, cacheRate: 0.01, outRate: 0.40, over200kMult: 1, defaultTtlSec: 420, label: 'Gemini Flash-Lite' },
-        { match: /gemini-3\.[5-9]-flash/i, inRate: 1.50, cacheRate: 0.15, outRate: 9.00, over200kMult: 1, defaultTtlSec: 420, label: 'Gemini 3.5+ Flash' },
-        { match: /gemini-3.*flash|gemini-2\.5-flash/i, inRate: 0.30, cacheRate: 0.03, outRate: 2.50, over200kMult: 1, defaultTtlSec: 420, label: 'Gemini Flash' },
-        { match: /gemini-3.*pro|gemini-2\.5-pro/i, inRate: 1.25, cacheRate: 0.125, outRate: 10.0, over200kMult: 2, defaultTtlSec: 420, label: 'Gemini Pro' },
+        { match: /gemini[-_]?4[-_]?argon|gemini[-_]?4[-_]?carbon/i, inRate: 4.0, cacheRate: 0.20, outRate: 20.0, over200kMult: 2, defaultTtlSec: 300, label: 'Gemini 4 Argon' },
+        { match: /gemini[-_]?4[-_]?neon/i, inRate: 3.0, cacheRate: 0.15, outRate: 15.0, over200kMult: 1, defaultTtlSec: 300, label: 'Gemini 4 Neon' },
+        { match: /gemini[-_]?4[-_]?hydrogen/i, inRate: 1.5, cacheRate: 0.075, outRate: 7.5, over200kMult: 1, defaultTtlSec: 300, label: 'Gemini 4 Hydrogen' },
+        { match: /gemini-3\.5-flash-lite|gemini-3\.1-flash-lite|gemini-2\.5-flash-lite/i, inRate: 0.10, cacheRate: 0.01, outRate: 0.40, over200kMult: 1, defaultTtlSec: 300, label: 'Gemini Flash-Lite' },
+        { match: /gemini-3\.[5-9]-flash/i, inRate: 1.50, cacheRate: 0.15, outRate: 9.00, over200kMult: 1, defaultTtlSec: 300, label: 'Gemini 3.5+ Flash' },
+        { match: /gemini-3.*flash|gemini-2\.5-flash/i, inRate: 0.30, cacheRate: 0.03, outRate: 2.50, over200kMult: 1, defaultTtlSec: 300, label: 'Gemini Flash' },
+        { match: /gemini-3.*pro|gemini-2\.5-pro/i, inRate: 1.25, cacheRate: 0.125, outRate: 10.0, over200kMult: 2, defaultTtlSec: 300, label: 'Gemini Pro' },
         { match: /claude-opus-4|claude-4-opus/i, inRate: 15.0, cacheRate: 1.50, outRate: 75.0, over200kMult: 1, defaultTtlSec: 300, label: 'Claude Opus' },
         { match: /claude.*sonnet/i, inRate: 3.0, cacheRate: 0.30, outRate: 15.0, over200kMult: 1, defaultTtlSec: 300, label: 'Claude Sonnet' },
         { match: /claude.*haiku/i, inRate: 0.80, cacheRate: 0.08, outRate: 4.0, over200kMult: 1, defaultTtlSec: 300, label: 'Claude Haiku' },
@@ -439,7 +439,7 @@
             outRate *= found.over200kMult;
         }
         // Starting Jan 12, 2027, Google Gemini 4 API default minimum cache TTL is 5 minutes (300s)
-        let defaultTtlSec = found ? found.defaultTtlSec : 420;
+        let defaultTtlSec = found ? found.defaultTtlSec : 300;
         if (isGemini4ThinkingModel(m) && Date.now() >= Date.UTC(2027, 0, 12)) {
             defaultTtlSec = 300;
         }
@@ -1632,13 +1632,13 @@
                 .join('');
             const legendHtml = tokParts
                 .filter(x => x.val > 0 || x.key === 'cache')
-                .map(x => `<span class="stcr-bd-item"><span class="stcr-bd-dot" style="background:${x.color}"></span>${x.label} ${(x.val >= 1000 ? (x.val / 1000).toFixed(1) + 'k' : x.val)} (${x.p}%)</span>`)
+                .map((x, idx) => `<span class="stcr-bd-item"><span class="stcr-bd-dot" style="background:${x.color}"></span>${x.label} ${(x.val >= 1000 ? (x.val / 1000).toFixed(1) + 'k' : x.val)} (${idx === 0 ? `占全楼${x.p}%` : `${x.p}%`})</span>`)
                 .join('');
             return `
             <div class="stcr-breakdown">
                 <div class="stcr-bd-head">
-                    <b>📦 本楼 Token 构成占比</b>
-                    <span style="opacity:0.8;">缓存命中率 ${rec.hitPct.toFixed(1)}%</span>
+                    <b>📦 全楼 Token 占比（含输入+输出）</b>
+                    <span style="opacity:0.85;">输入缓存命中率 ${rec.hitPct.toFixed(1)}%</span>
                 </div>
                 <div class="stcr-bd-bar">${segsHtml}</div>
                 <div class="stcr-bd-legend">${legendHtml}</div>
@@ -2410,30 +2410,32 @@
             positionFloatingChip(chip);
             chip.classList.add('stcr-visible');
             chip.style.display = 'inline-flex';
-            chip.style.zIndex = '2500';
+            chip.style.zIndex = '3150';
             chip.classList.remove('stcr-warm', 'stcr-cooling', 'stcr-cold');
+
+            const estTtl = (settings.stats.observedMinTimeoutMissGapSec > 180 && settings.stats.observedMinTimeoutMissGapSec < 600)
+                ? Math.round(settings.stats.observedMinTimeoutMissGapSec * 0.85)
+                : (runtime.lastTurnTtlSec || 300);
 
             if (!runtime.lastTurnFinishedAt) {
                 chip.classList.add('stcr-cold');
-                chip.title = '缓存保活计时器待命 · 发送第 1 楼后自动开始实时倒计时（点击打开面板）';
+                chip.title = '缓存保活倒计时待命 · 发送第 1 楼后自动开始 05:00 实时倒计时（点击打开面板）';
                 chip.innerHTML = `
                     <span class="stcr-chip-close" data-stcr-close="1" title="关闭浮标（可在扩展面板重新开启）">×</span>
-                    <div class="stcr-tile-main"><span style="font-size:10px;">⏱</span><span>待暖机</span></div>
-                    <div class="stcr-tile-sub">保活计</div>
+                    <div class="stcr-tile-main"><span style="font-size:10px;">⏱</span><span>${fmtCountdownMMSS(estTtl)}</span></div>
+                    <div class="stcr-tile-sub">待首楼</div>
                 `;
+                updateWarmthBarLive(settings, estTtl);
                 return;
             }
 
             const elapsedSec = Math.max(0, Math.floor((Date.now() - runtime.lastTurnFinishedAt) / 1000));
-            const estTtl = settings.stats.observedMinTimeoutMissGapSec > 180
-                ? Math.round(settings.stats.observedMinTimeoutMissGapSec * 0.85)
-                : (runtime.lastTurnTtlSec || 540);
 
             let dot = '🟢';
             let mainText = '';
             let subText = '';
             const rec = runtime.lastRecord;
-            const hitStr = rec && typeof rec.hitPct === 'number' ? `中${rec.hitPct.toFixed(0)}%` : '温热中';
+            const hitStr = rec && typeof rec.hitPct === 'number' ? `中${rec.hitPct.toFixed(0)}%` : '保活中';
 
             if (elapsedSec < estTtl * 0.72) {
                 chip.classList.add('stcr-warm');
@@ -2441,7 +2443,7 @@
                 const remainSec = Math.max(1, estTtl - elapsedSec);
                 mainText = fmtCountdownMMSS(remainSec);
                 subText = hitStr;
-                chip.title = `缓存温热倒计时 ${mainText} · 距上楼 ${fmtDuration(elapsedSec)} · ${hitStr}（点击打开面板）`;
+                chip.title = `缓存保活倒计时 ${mainText} · 距上楼 ${fmtDuration(elapsedSec)} · ${hitStr}（点击打开面板）`;
             } else if (elapsedSec < estTtl) {
                 chip.classList.add('stcr-cooling');
                 dot = '🟡';
@@ -2451,11 +2453,12 @@
                 chip.title = `缓存即将过期（剩 ${mainText}）· 已闲置 ${fmtDuration(elapsedSec)}（点击打开面板）`;
             } else {
                 chip.classList.add('stcr-cold');
-                dot = '⚪';
+                dot = '⏱';
                 const mins = Math.max(1, Math.round(elapsedSec / 60));
-                mainText = mins >= 60 ? `${Math.floor(mins / 60)}h+` : `${mins}m`;
-                subText = '需暖机';
-                chip.title = `缓存可能已回收 · 已闲置 ${fmtDuration(elapsedSec)}，下楼将重新暖机（点击打开面板）`;
+                const agoTag = mins >= 60 ? `${Math.floor(mins / 60)}h+` : `${mins}m`;
+                mainText = '00:00';
+                subText = `已过${agoTag}`;
+                chip.title = `保活倒计时 00:00（已闲置 ${fmtDuration(elapsedSec)}）· 发下一楼后重新开始 ${fmtCountdownMMSS(estTtl)} 实时倒计时（点击打开面板）`;
             }
 
             chip.innerHTML = `
@@ -2463,9 +2466,35 @@
                 <div class="stcr-tile-main"><span style="font-size:9px;">${dot}</span><span>${mainText}</span></div>
                 <div class="stcr-tile-sub">${subText}</div>
             `;
+            updateWarmthBarLive(settings, estTtl);
         } catch (err) {
             pushDebugLog('chip_err', err?.message || String(err));
         }
+    }
+
+    function updateWarmthBarLive(settings, estTtlOverride) {
+        const elWarmth = document.getElementById('stcr-warmth-status');
+        if (!elWarmth) return;
+        const st = settings?.stats || {};
+        const maxHit = st.observedMaxHitGapSec ? fmtDuration(st.observedMaxHitGapSec) : '待实测';
+        const minMiss = st.observedMinTimeoutMissGapSec ? fmtDuration(st.observedMinTimeoutMissGapSec) : '待实测';
+        const estTtl = estTtlOverride || runtime.lastTurnTtlSec || 300;
+        if (!runtime.lastTurnFinishedAt) {
+            elWarmth.innerHTML = `
+                <div><b>⏱ 保活倒计时：</b><b>${fmtCountdownMMSS(estTtl)}</b>（待发送第 1 楼开始计时）</div>
+                <div style="opacity:0.8;">自校准记录：最长成功命中间隔 <b>${maxHit}</b> ｜ 最短超时淘汰间隔 <b>${minMiss}</b></div>
+            `;
+            return;
+        }
+        const elapsedSec = Math.max(0, Math.floor((Date.now() - runtime.lastTurnFinishedAt) / 1000));
+        const remainSec = Math.max(0, estTtl - elapsedSec);
+        const timerBadge = remainSec > 0
+            ? `<b class="stcr-green">${remainSec <= 80 ? '🟡' : '🟢'} ${fmtCountdownMMSS(remainSec)}</b>（距上楼 ${fmtDuration(elapsedSec)}）`
+            : `<b>⚪ 00:00 已过保活期</b>（距上楼 ${fmtDuration(elapsedSec)} · 发新消息重开 ${fmtCountdownMMSS(estTtl)} 倒计时）`;
+        elWarmth.innerHTML = `
+            <div><b>⏱ 保活倒计时：</b>${timerBadge}</div>
+            <div style="opacity:0.8;">自校准记录：最长成功命中间隔 <b>${maxHit}</b> ｜ 最短超时淘汰间隔 <b>${minMiss}</b></div>
+        `;
     }
 
     function updateDashboardUI() {
@@ -2625,13 +2654,7 @@
             }
         }
         if (elWarmth) {
-            const maxHit = st.observedMaxHitGapSec ? fmtDuration(st.observedMaxHitGapSec) : '待实测';
-            const minMiss = st.observedMinTimeoutMissGapSec ? fmtDuration(st.observedMinTimeoutMissGapSec) : '待实测';
-            const elapsed = runtime.lastTurnFinishedAt ? fmtDuration(Math.floor((Date.now() - runtime.lastTurnFinishedAt) / 1000)) : '尚未发消息';
-            elWarmth.innerHTML = `
-                <div><b>⏱ 缓存保活监测：</b>距上楼 <b>${elapsed}</b></div>
-                <div style="opacity:0.8;">自校准记录：最长成功命中间隔 <b>${maxHit}</b> ｜ 最短超时淘汰间隔 <b>${minMiss}</b></div>
-            `;
+            updateWarmthBarLive(settings);
         }
         if (elCompare) {
             if (hideMoney) {
@@ -2789,35 +2812,48 @@
 
         const presetStats = getActivePresetCharStats();
         const m = rec.diagMeta || {};
-        const ratio = 0.68; // empirical Gemini CN/EN token-per-char
 
-        // Input cached split: system prefix vs cached chat history/summary
-        const sysChars = m.currSysLen || (presetStats.preChars + presetStats.wbChars);
-        const estSysTok = sysChars > 0 ? Math.min(bt.promptTokens, Math.round(sysChars * ratio)) : 0;
-        const cachedSysTok = Math.min(bt.cachedTokens, estSysTok);
+        // Exact proportional allocation of promptTokens across [前置系统+世界书] -> [历史聊天] -> [后置规则]
+        const sysChars = Math.max(0, Number(m.currSysLen || (presetStats.preChars + presetStats.wbChars) || 0));
+        const postChars = Math.max(0, Number(m.tailSysChars || presetStats.postChars || 0));
+        const chatChars = Math.max(0, Number(m.chatBodyChars || 0));
+        const sumCharsInput = sysChars + chatChars + postChars;
+
+        let totalSysTok = 0;
+        let totalPostTok = 0;
+        let totalChatTok = 0;
+        if (sumCharsInput > 0) {
+            totalSysTok = Math.min(bt.promptTokens, Math.round(bt.promptTokens * (sysChars / sumCharsInput)));
+            totalPostTok = Math.min(bt.promptTokens - totalSysTok, Math.round(bt.promptTokens * (postChars / sumCharsInput)));
+            totalChatTok = Math.max(0, bt.promptTokens - totalSysTok - totalPostTok);
+        } else {
+            totalChatTok = bt.promptTokens;
+        }
+
+        // Prefix cache always fills strictly from front to back: [Sys] -> [Chat] -> [Post]
+        const cachedSysTok = Math.min(bt.cachedTokens, totalSysTok);
         const cachedHistTok = Math.max(0, bt.cachedTokens - cachedSysTok);
 
-        // Input uncached split: post-chatHistory rules vs newly added turn/uncached remainder
-        const postChars = m.tailSysChars || presetStats.postChars;
-        const estPostTok = postChars > 0 ? Math.min(bt.uncachedTokens, Math.round(postChars * ratio)) : 0;
-        const uncachedNewTok = Math.max(0, bt.uncachedTokens - estPostTok);
+        const uncachedSysTok = Math.max(0, totalSysTok - cachedSysTok);
+        const remUncachedAfterSys = Math.max(0, bt.uncachedTokens - uncachedSysTok);
+        const estPostTok = Math.min(remUncachedAfterSys, totalPostTok);
+        const uncachedNewTok = Math.max(0, remUncachedAfterSys - estPostTok);
 
-        // Output split: visible CoT (<blend>/reasoning) vs body (<content>) vs trailing menu/other
+        // Output split: visible CoT (<blend>/<thinking>/<thought>/<cot>/reasoning) vs body (<content>) vs trailing menu/options
         const mes = turn.mes || '';
         const reasoning = turn.reasoning || '';
         let outBodyTok = bt.visibleOutputTokens;
         let outCotTok = 0;
         let outMenuTok = 0;
         if (mes.length > 0 || reasoning.length > 0) {
-            const blendMatch = !reasoning ? mes.match(/<blend>([\s\S]*?)<\/blend>/i) : null;
-            const cotChars = reasoning ? reasoning.length : (blendMatch ? blendMatch[0].length : 0);
-            const contentMatch = mes.match(/<content>([\s\S]*?)<\/content>/i);
-            const bodyChars = contentMatch
-                ? contentMatch[0].length
-                : Math.max(0, mes.length - (blendMatch ? blendMatch[0].length : 0));
-            const menuChars = contentMatch
-                ? Math.max(0, mes.length - contentMatch[0].length - (blendMatch ? blendMatch[0].length : 0))
-                : 0;
+            const cotTagMatch = !reasoning
+                ? mes.match(/<(?:blend|thinking|thought|cot)>([\s\S]*?)<\/(?:blend|thinking|thought|cot)>|```(?:thinking|thought|cot)[\s\S]*?```/i)
+                : null;
+            const cotChars = reasoning ? reasoning.length : (cotTagMatch ? cotTagMatch[0].length : 0);
+            const strippedNoCot = cotTagMatch ? mes.replace(cotTagMatch[0], '') : mes;
+            const contentMatch = strippedNoCot.match(/<content>([\s\S]*?)<\/content>/i);
+            const bodyChars = contentMatch ? contentMatch[0].length : strippedNoCot.length;
+            const menuChars = contentMatch ? Math.max(0, strippedNoCot.length - contentMatch[0].length) : 0;
             const sumChars = Math.max(1, cotChars + bodyChars + menuChars);
             outCotTok = Math.round(bt.visibleOutputTokens * (cotChars / sumChars));
             outMenuTok = Math.round(bt.visibleOutputTokens * (menuChars / sumChars));
@@ -2837,6 +2873,7 @@
             savedRmb: Number(rec.savedUsd || 0) * rate,
             cachedSysTok,
             cachedHistTok,
+            uncachedSysTok,
             estPostTok,
             uncachedNewTok,
             outBodyTok,
@@ -2918,12 +2955,15 @@
 
             const pTokC = (a.bt.cachedTokens / a.totalTok * 100);
             const pTokU = (a.bt.uncachedTokens / a.totalTok * 100);
-            const pTokO = ((a.bt.visibleOutputTokens + a.bt.thoughtsTokens) / a.totalTok * 100);
+            const pTokVisOut = (a.bt.visibleOutputTokens / a.totalTok * 100);
+            const pTokThink = (a.bt.thoughtsTokens / a.totalTok * 100);
+            const inHitPct = a.bt.promptTokens > 0 ? (a.bt.cachedTokens / a.bt.promptTokens * 100) : 0;
+            const inMissPct = a.bt.promptTokens > 0 ? (a.bt.uncachedTokens / a.bt.promptTokens * 100) : 0;
             const pRmbC = (a.cacheRmb / a.totalRmb * 100);
             const pRmbU = (a.uncachedRmb / a.totalRmb * 100);
             const pRmbO = ((a.outRmb + a.thinkRmb) / a.totalRmb * 100);
 
-            const maxRowTok = Math.max(1, a.cachedHistTok, a.cachedSysTok, a.estPostTok, a.uncachedNewTok, a.outBodyTok, a.outCotTok);
+            const maxRowTok = Math.max(1, a.cachedHistTok, a.cachedSysTok, a.uncachedSysTok, a.estPostTok, a.uncachedNewTok, a.outBodyTok, a.outCotTok);
             const barRow = (color, name, tok, rmb) => `
                 <div class="stcr-adv-row">
                     <div class="stcr-adv-rname"><span class="stcr-adv-dot" style="background:${color}"></span>${escapeHtml(name)}</div>
@@ -2979,16 +3019,17 @@
                         <div class="stcr-adv-csub">总计 ${a.totalTok.toLocaleString()} tok${hideMoney ? ` · 命中 ${rec.hitPct}%` : ` · 实付 ¥${a.totalRmb.toFixed(2)}${a.savedRmb >= 0.01 ? `（省 ¥${a.savedRmb.toFixed(2)}）` : ''}`}</div>
                     </div>
                     <div class="stcr-adv-kpis">
-                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">命中缓存输入</div><div class="stcr-adv-kv" style="color:#34d399;">${a.bt.cachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokC.toFixed(1)}%${hideMoney ? '' : ` · 花 ¥${a.cacheRmb.toFixed(2)}`}</div></div>
-                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">未命中输入</div><div class="stcr-adv-kv" style="color:#fbbf24;">${a.bt.uncachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokU.toFixed(1)}%${hideMoney ? '' : ` · 花 ¥${a.uncachedRmb.toFixed(2)}`}</div></div>
-                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">正文+思维链输出</div><div class="stcr-adv-kv" style="color:#a78bfa;">${a.bt.visibleOutputTokens.toLocaleString()}</div><div class="stcr-adv-ks">占量 ${pTokO.toFixed(1)}%${hideMoney ? '' : ` · 花 ¥${a.outRmb.toFixed(2)}`}</div></div>
-                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">原生隐藏思考</div><div class="stcr-adv-kv" style="color:#f87171;">${a.bt.thoughtsTokens.toLocaleString()}</div><div class="stcr-adv-ks">${hideMoney ? (a.bt.thoughtsTokens <= 10 ? '已压锁' : '建议加锁') : `花 ¥${a.thinkRmb.toFixed(2)}`}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">命中缓存输入</div><div class="stcr-adv-kv" style="color:#34d399;">${a.bt.cachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占输入 ${inHitPct.toFixed(1)}% · 全楼 ${pTokC.toFixed(1)}%${hideMoney ? '' : ` · ¥${a.cacheRmb.toFixed(2)}`}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">未命中输入</div><div class="stcr-adv-kv" style="color:#fbbf24;">${a.bt.uncachedTokens.toLocaleString()}</div><div class="stcr-adv-ks">占输入 ${inMissPct.toFixed(1)}% · 全楼 ${pTokU.toFixed(1)}%${hideMoney ? '' : ` · ¥${a.uncachedRmb.toFixed(2)}`}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">正文+思维链输出</div><div class="stcr-adv-kv" style="color:#a78bfa;">${a.bt.visibleOutputTokens.toLocaleString()}</div><div class="stcr-adv-ks">占全楼 ${pTokVisOut.toFixed(1)}%${hideMoney ? '' : ` · 花 ¥${a.outRmb.toFixed(2)}`}</div></div>
+                        <div class="stcr-adv-kpi"><div class="stcr-adv-kl">原生隐藏思考</div><div class="stcr-adv-kv" style="color:#f87171;">${a.bt.thoughtsTokens.toLocaleString()}</div><div class="stcr-adv-ks">占全楼 ${pTokThink.toFixed(1)}% · ${hideMoney ? (a.bt.thoughtsTokens <= 10 ? '已压锁' : '建议加锁') : `¥${a.thinkRmb.toFixed(2)}`}</div></div>
                     </div>
-                    <div class="stcr-adv-dual-lbl"><span><b>按 Token 数量</b></span><span class="stcr-adv-csub">命中率 ${rec.hitPct}%</span></div>
+                    <div class="stcr-adv-dual-lbl"><span><b>按全楼总 Token 数量</b>（输入+输出共 ${a.totalTok.toLocaleString()}）</span><span class="stcr-adv-csub">输入缓存命中率 ${inHitPct.toFixed(1)}%</span></div>
                     <div class="stcr-adv-track">
-                        ${pTokC > 0 ? `<div class="stcr-adv-seg" style="width:${pTokC.toFixed(1)}%;background:#10b981;">${pTokC >= 12 ? `缓存 ${pTokC.toFixed(1)}%` : ''}</div>` : ''}
-                        ${pTokU > 0 ? `<div class="stcr-adv-seg" style="width:${pTokU.toFixed(1)}%;background:#f59e0b;">${pTokU >= 10 ? `${pTokU.toFixed(1)}%` : ''}</div>` : ''}
-                        ${pTokO > 0 ? `<div class="stcr-adv-seg" style="width:${pTokO.toFixed(1)}%;background:#8b5cf6;">${pTokO >= 10 ? `${pTokO.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pTokC > 0 ? `<div class="stcr-adv-seg" style="width:${pTokC.toFixed(1)}%;background:#10b981;">${pTokC >= 14 ? `缓存占全楼 ${pTokC.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pTokU > 0 ? `<div class="stcr-adv-seg" style="width:${pTokU.toFixed(1)}%;background:#f59e0b;">${pTokU >= 12 ? `未命中 ${pTokU.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pTokVisOut > 0 ? `<div class="stcr-adv-seg" style="width:${pTokVisOut.toFixed(1)}%;background:#8b5cf6;">${pTokVisOut >= 10 ? `${pTokVisOut.toFixed(1)}%` : ''}</div>` : ''}
+                        ${pTokThink > 0 ? `<div class="stcr-adv-seg" style="width:${pTokThink.toFixed(1)}%;background:#ef4444;">${pTokThink >= 10 ? `${pTokThink.toFixed(1)}%` : ''}</div>` : ''}
                     </div>
                     ${rmbCompareTrackHtml}
                 </div>
@@ -3007,8 +3048,9 @@
                     ${a.bt.uncachedTokens > 0 ? `
                     <div class="stcr-adv-sec"><span>🟡 未命中输入区${hideMoney ? '' : `（$${a.pricing.inRate.toFixed(2)}/1M）`}</span><span>${a.bt.uncachedTokens.toLocaleString()} tok${hideMoney ? '' : ` · ¥${a.uncachedRmb.toFixed(2)}`}</span></div>
                     <div class="stcr-adv-rows">
+                        ${a.uncachedSysTok > 0 ? barRow('#ef4444', '前置系统+世界书（未命中重算）', a.uncachedSysTok, a.rmbOf(a.uncachedSysTok, a.pricing.inRate)) : ''}
+                        ${a.uncachedNewTok > 0 ? barRow('#fb923c', a.bt.cachedTokens > 0 ? '本轮新增对话/未缓存历史' : '历史+本轮对话（未命中重算）', a.uncachedNewTok, a.rmbOf(a.uncachedNewTok, a.pricing.inRate)) : ''}
                         ${a.estPostTok > 0 ? barRow('#f59e0b', '后置未缓存规则', a.estPostTok, a.rmbOf(a.estPostTok, a.pricing.inRate)) : ''}
-                        ${a.uncachedNewTok > 0 ? barRow('#fb923c', '新增对话/重算段', a.uncachedNewTok, a.rmbOf(a.uncachedNewTok, a.pricing.inRate)) : ''}
                     </div>` : ''}
                     <div class="stcr-adv-sec"><span>🟣 本楼输出区${hideMoney ? '' : `（$${a.pricing.outRate.toFixed(2)}/1M）`}</span><span>${(a.bt.visibleOutputTokens + a.bt.thoughtsTokens).toLocaleString()} tok${hideMoney ? '' : ` · ¥${(a.outRmb + a.thinkRmb).toFixed(2)}`}</span></div>
                     <div class="stcr-adv-rows">
@@ -3782,8 +3824,9 @@
                     tickCount++;
                     const s = getSettings();
                     const elapsed = runtime.lastTurnFinishedAt ? (Date.now() - runtime.lastTurnFinishedAt) / 1000 : 999999;
-                    if (s.enabled && s.showFloatingChip && elapsed < 900) {
+                    if (s.enabled && (elapsed < 900 || document.getElementById('stcr-drawer')?.offsetParent)) {
                         updateFloatingChip();
+                        updateWarmthBarLive(s);
                     } else if (tickCount % 15 === 0) {
                         updateFloatingChip();
                     }

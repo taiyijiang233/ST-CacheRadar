@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "太一",
-    "version": "1.9.0",
+    "version": "1.9.1",
     "homePage": "https://github.com/taiyijiang233/ST-CacheRadar",
     "auto_update": true
 }
