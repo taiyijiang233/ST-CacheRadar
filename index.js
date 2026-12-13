@@ -1,5 +1,5 @@
 /**
- * 账单雷达 ST-CacheRadar v1.8.0
+ * 账单雷达 ST-CacheRadar v1.9.0
  * Author: 太一
  *
  * Pure frontend SillyTavern extension (Gemini 4 specialized, multi-provider compatible):
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXT_KEY = 'ST_CacheRadar';
-    const VERSION = '1.8.0';
+    const VERSION = '1.9.0';
     const AUTHOR = '太一';
     const OK_LOCK_REGEX = /single (?:brief check|token)\s*\("OK"\)|immediately.*?"OK"|end native\/internal thinking immediately/i;
     const OK_LOCK_TEXT = '\n\n[Internal Thinking Limit]\n- End native/internal thinking IMMEDIATELY after a single brief check ("OK").\n- If the active preset specifies a visible thinking/scratchpad tag, put all planning there; otherwise begin the reply directly without lengthy hidden reasoning.';
@@ -823,15 +823,17 @@
 
         if (currSnap.sysHash !== prevSnap.sysHash) {
             const diff = findFirstDiff(prevSnap.sysText || '', currSnap.sysText || '');
+            const lenDelta = (currSnap.sysLen || 0) - (prevSnap.sysLen || 0);
+            const deltaStr = lenDelta !== 0 ? `（长度${lenDelta > 0 ? '+' : ''}${lenDelta}字）` : '';
             const hint = diff
-                ? `前缀第 ${diff.offset.toLocaleString()} 字发生变动，导致整段缓存失效重写`
-                : '系统前缀文本变化（可能是世界书新触发、动态宏或编辑了角色卡/预设）';
+                ? `前缀第 ${diff.offset.toLocaleString()} 字发生变动${deltaStr}，导致整段缓存失效重写`
+                : `系统前缀文本变化${deltaStr}（可能是前置关键词世界书进退场、动态宏或编辑了角色卡/预设）`;
             return {
                 level: 'bad',
                 code: 'SYS_DIFF',
                 shortTag: diff ? `前缀第${diff.offset}字变动` : '前缀文本变动',
                 reason: hint,
-                fixTip: '若是时间/随机宏或高频变动世界书，建议挪到 chatHistory 之后。',
+                fixTip: '预设开关未动却在中段增删字数，极常见于世界书「🟢绿灯关键词词条」插在角色定义前/后随对话反复进退场！词条少建议改「🔵蓝灯永久常驻」，词条多请改 @D 2~4 靠后注入（注意：大量词条全改蓝灯常驻会增加每楼基础输入费用）。',
                 diffSnippet: diff ? `旧: ...${diff.prevSnippet}...\n新: ...${diff.currSnippet}...` : '',
                 diffMeta: diff ? `systemInstruction first diff at char ${diff.offset} (len ${prevSnap.sysLen} -> ${currSnap.sysLen})` : '',
                 alerts,
@@ -1888,10 +1890,108 @@
         }
     }
 
-    const AI_SELF_CHECK_PROMPT = '请对上传的酒馆预设/角色卡做只读体检，勿乱删灵魂设定：1.统计chatHistory前后启用字数，标出后置静态大块、前置动态宏与G4失效的thinkingBudget:0；2.挑出可精简的重复设定、过长思考链与末尾行动选项提示，必须列出修改前后Diff对比供我核对；3.打0-100分，列可前移项与须留后的强约束，确认Diff后再保原identifier导出。';
+    const AI_SELF_CHECK_PROMPT = '请对上传的酒馆预设/角色卡/世界书做只读体检，勿乱删灵魂设定：1.统计chatHistory前后启用字数，标出后置静态大块、前置动态宏、前置🟢绿灯关键词世界书（进退场会炸整单缓存）与G4失效的thinkingBudget:0；2.挑出可精简的重复设定、过长思考链与末尾行动选项提示，必须列修改前后Diff对比供我核对（并提醒哪些改动如绿灯改蓝灯常驻会增加每楼基础Token）；3.打0-100分，列可前移项与须留后的强约束，确认Diff后再保原identifier导出。';
 
-    // Comprehensive read-only Pitfall Health Checkup + Interactive Self-Check Checklist (v1.8.0)
-    function auditCurrentPreset() {
+    async function scanActiveWorldbooks(ctx) {
+        const result = {
+            bookNames: [],
+            preKeywordEntries: [],
+            preKeywordChars: 0,
+            constantChars: 0,
+            dynamicMacroEntries: [],
+        };
+        try {
+            const names = new Set();
+            // 1. Global active worldbooks from DOM #world_info or settings
+            const wiSel = document.getElementById('world_info');
+            if (wiSel && wiSel.selectedOptions) {
+                for (const opt of Array.from(wiSel.selectedOptions)) {
+                    const txt = String(opt.textContent || opt.value || '').trim();
+                    if (txt && !/^[-—\s]*none|^无$/i.test(txt)) names.add(txt);
+                }
+            }
+            const globalSel = ctx?.worldInfoSettings?.world_info?.globalSelect;
+            if (Array.isArray(globalSel)) {
+                for (const n of globalSel) if (n) names.add(String(n));
+            }
+            // 2. Chat-bound worldbook
+            const chatWi = ctx?.chatMetadata?.world_info;
+            if (chatWi) names.add(String(chatWi));
+            // 3. Active character primary & extra worldbooks
+            const ch = (ctx?.characters && ctx?.characterId !== undefined && ctx?.characterId !== null)
+                ? ctx.characters[ctx.characterId]
+                : null;
+            const charPrimaryWi = ch?.data?.extensions?.world;
+            if (charPrimaryWi) names.add(String(charPrimaryWi));
+            if (ch?.avatar) {
+                const charNameKey = String(ch.avatar).replace(/\.[^.]+$/, '');
+                const charLore = ctx?.worldInfoSettings?.world_info?.charLore;
+                if (Array.isArray(charLore)) {
+                    const found = charLore.find(x => x && x.name === charNameKey);
+                    if (Array.isArray(found?.extraBooks)) {
+                        for (const b of found.extraBooks) if (b) names.add(String(b));
+                    }
+                }
+            }
+
+            const dynamicMacroRe = /\{\{(?!\/\/)(random|roll|pick|time|date|isotime|isodate|datetimeformat|weekday|idle_duration|lastUserMessage|lastMessage|lastMessageId)(?:::|\s|\}\})/i;
+            const headers = (typeof ctx?.getRequestHeaders === 'function')
+                ? ctx.getRequestHeaders()
+                : { 'Content-Type': 'application/json' };
+
+            const inspectEntryList = (bookLabel, entriesRaw) => {
+                const list = Array.isArray(entriesRaw)
+                    ? entriesRaw
+                    : (entriesRaw && typeof entriesRaw === 'object' ? Object.values(entriesRaw) : []);
+                for (const e of list) {
+                    if (!e || e.disable === true || e.enabled === false) continue;
+                    const c = String(e.content || '');
+                    const eName = String(e.comment || (Array.isArray(e.key) ? e.key[0] : '') || '未命名词条').trim();
+                    const isConst = Boolean(e.constant);
+                    const pos = Number(e.position ?? 1);
+                    const depth = Number(e.depth ?? 4);
+                    // In ST World Info: pos 4 is @D depth in chat; pos 0/1/2/3/5/6 or high @D inject into/near prefix!
+                    const isPrefixOrEarly = (pos !== 4) || (depth > 6);
+                    if (isConst) {
+                        result.constantChars += c.length;
+                    } else if (isPrefixOrEarly) {
+                        result.preKeywordChars += c.length;
+                        result.preKeywordEntries.push(`${eName}(${c.length}字)`);
+                    }
+                    const dm = c.match(dynamicMacroRe);
+                    if (dm && (isConst || isPrefixOrEarly)) {
+                        result.dynamicMacroEntries.push(`${bookLabel}:${eName} → ${dm[0]}`);
+                    }
+                }
+            };
+
+            if (names.size > 0) {
+                for (const name of names) {
+                    try {
+                        const res = await fetch('/api/worldinfo/get', {
+                            method: 'POST',
+                            headers,
+                            body: JSON.stringify({ name }),
+                        });
+                        if (res.ok) {
+                            const data = await res.json();
+                            if (data && data.entries) {
+                                result.bookNames.push(name);
+                                inspectEntryList(name, data.entries);
+                            }
+                        }
+                    } catch {}
+                }
+            } else if (ch?.data?.character_book?.entries) {
+                result.bookNames.push(ch.data.character_book.name || '角色内嵌世界书');
+                inspectEntryList('角色世界书', ch.data.character_book.entries);
+            }
+        } catch {}
+        return result;
+    }
+
+    // Comprehensive read-only Pitfall Health Checkup + Interactive Self-Check Checklist (v1.9.0)
+    async function auditCurrentPreset() {
         const ctx = getCtx();
         const oai = ctx?.chatCompletionSettings;
         const settings = getSettings();
@@ -1969,6 +2069,12 @@
         }
         postFatBlocks.sort((a, b) => b.len - a.len);
 
+        // Scan active Worldbooks for prefix green-light keyword-triggered entries
+        const wbScan = await scanActiveWorldbooks(ctx);
+        if (wbScan.dynamicMacroEntries.length) {
+            cacheBusters.push(...wbScan.dynamicMacroEntries);
+        }
+
         // Scan active Character Card + User Persona size (read-only)
         let charChars = 0;
         let charExChars = 0;
@@ -1997,6 +2103,7 @@
         const sideHist = hist.filter(r => r && r.isMainChatCall === false);
         const regenTurns = mainHist.filter(r => r.reqType === 'regenerate' || r.diag?.code === 'REGENERATE_SHIFT');
         const swipeTurns = mainHist.filter(r => r.reqType === 'swipe');
+        const sysDiffTurns = mainHist.filter(r => r.diag?.code === 'SYS_DIFF');
         const longPresetDrops = mainHist.filter(r => (r.promptTokens || 0) >= 15000 && (r.diag?.code === 'PRESET_SWITCHED' || r.diag?.code === 'PRESET_TOGGLE'));
         const idleTimeoutDrops = mainHist.filter(r => r.diag?.code === 'IDLE_TIMEOUT');
         const expensiveSideCalls = sideHist.filter(r => /argon|carbon|neon|pro|opus|sonnet/i.test(String(r.model || '')));
@@ -2006,7 +2113,7 @@
         const habitFindings = [];
         const autoPassed = {};
 
-        // 1. Static Config & Output Bloat Checks
+        // 1. Static Config, Worldbook & Output Bloat Checks
         if (isGemini && oai.use_sysprompt === false) {
             score -= 15;
             staticFindings.push(`🔴 <b>未开启「使用系统提示词 (use_sysprompt)」</b>：Gemini 建议开启此项以将前置静态规则打包进 systemInstruction`);
@@ -2018,6 +2125,14 @@
         } else {
             autoPassed.noMacro = true;
             staticFindings.push(`✅ 前置区（chatHistory 前）无随机/时间炸缓存动态宏`);
+        }
+
+        if (wbScan.preKeywordEntries.length > 0) {
+            score -= 18;
+            staticFindings.push(`🔴 <b>世界书含 ${wbScan.preKeywordEntries.length} 条前置「🟢绿灯关键词词条」</b>（共 ${wbScan.preKeywordChars.toLocaleString()} 字：${wbScan.preKeywordEntries.slice(0, 3).map(escapeHtml).join('、')}）：随对话关键词反复进退场会导致前缀第 1 万多字变动、整单缓存掉 0%！词条少建议改<b>🔵蓝灯永久常驻</b>，词条多请改 <b>@D 2~4 靠后注入</b>（⚠️注意：大量词条全改蓝灯常驻会增加每楼基础输入费用）`);
+        } else if (wbScan.bookNames.length > 0) {
+            autoPassed.wbStable = true;
+            staticFindings.push(`✅ 当前世界书（${wbScan.bookNames.slice(0, 2).map(escapeHtml).join('、')}）无前置🟢绿灯横跳词条（🔵常驻 ${wbScan.constantChars.toLocaleString()} 字${wbScan.constantChars > 9000 ? '，常驻体量偏大注意基础字数开销' : ''}）`);
         }
 
         if (depthBusters.length) {
@@ -2087,6 +2202,14 @@
         }
 
         // 2. Recent Gameplay & Habit Checks
+        if (sysDiffTurns.length > 0) {
+            const sampleTag = sysDiffTurns[0]?.diag?.shortTag || '前缀中段字数变动';
+            score -= 10;
+            habitFindings.push(`🟡 <b>近期捕获 ${sysDiffTurns.length} 次「${escapeHtml(sampleTag)}」整单掉 0% 缓存</b>：常见于前置<b>🟢绿灯关键词世界书</b>随对话反复进退场！少量词条建议改<b>🔵蓝灯永久常驻</b>，大量词条改 <b>@D 2~4</b>（注意全改常驻会增加单楼基础字数）`);
+        } else if (mainHist.length >= 3 && wbScan.preKeywordEntries.length === 0) {
+            autoPassed.wbStable = true;
+        }
+
         if (regenTurns.length > 0) {
             score -= 10;
             habitFindings.push(`🟡 <b>近期使用了 ${regenTurns.length} 次 Regenerate 重新生成</b>：删楼重发极易导致楼层与深度注入错位炸缓存！重刷请改用气泡右下角<b>滑块（Swipe &gt;）</b>替代`);
@@ -2119,23 +2242,24 @@
         }
 
         if (!habitFindings.length) {
-            habitFindings.push(`ℹ️ 暂未抓到近期操作坏习惯（跑几楼后可自动检测 Regenerate 错位、断聊超时与贵模型跑总结）`);
+            habitFindings.push(`ℹ️ 暂未抓到近期操作坏习惯（跑几楼后可自动检测世界书横跳、Regenerate 错位、断聊超时与贵模型跑总结）`);
         }
 
         score = Math.max(0, Math.min(100, score));
         const badgeCls = score >= 85 ? 'stcr-score-good' : score >= 60 ? 'stcr-score-mid' : 'stcr-score-bad';
 
-        // 3. Interactive 9-Item Pitfall Self-Check Table
+        // 3. Interactive 10-Item Pitfall Self-Check Table + Cost Trade-off Notice
         const CHECKLIST_ITEMS = [
             { key: 'okLock',        auto: autoPassed.okLock,        txt: '1. <b>开 OK 思考锁</b>：G4 关不掉内置思考，已开 OK 锁压到 2 tok' },
             { key: 'orderOk',       auto: autoPassed.orderOk,       txt: '2. <b>静态设定前移</b>：chatHistory 后的纯静态大块已挪到前面（强约束留后面）' },
             { key: 'noMacro',       auto: autoPassed.noMacro,       txt: '3. <b>清空前置动态宏</b>：chatHistory 前无 random / time 等每楼变动宏' },
-            { key: 'useSwipe',      auto: autoPassed.useSwipe,      txt: '4. <b>滑块代替 Regenerate</b>：重刷改用气泡右下角滑块切换，防删楼错位炸缓存' },
-            { key: 'shortTest',     auto: autoPassed.shortTest,     txt: '5. <b>短文定风再跑长线</b>：不在几万字长文里频繁切预设/开关试风格' },
-            { key: 'cheapSummary',  auto: autoPassed.cheapSummary,  txt: '6. <b>低频总结 + 换便宜模型</b>：20 多楼一总结，且总结单独绑便宜模型（如 Flash）' },
-            { key: 'contChat',      auto: autoPassed.contChat,      txt: '7. <b>5 分钟内集中连聊</b>：应对 1.12 写缓存涨 1.25 倍新规，减少断聊重复暖机' },
-            { key: 'trimDiff',      auto: false,                    txt: '8. <b>AI 精简卡与预设（必看 Diff）</b>：砍掉重复人设废话，逐条核对前后 Diff 防丢魂' },
-            { key: 'trimCotOpt',    auto: autoPassed.noNextOptions, txt: '9. <b>压短思考链 + 关下一步提示</b>：输出永远死贵！关掉末尾选项提示自己想怎么回' },
+            { key: 'wbStable',      auto: autoPassed.wbStable,      txt: '4. <b>世界书防进退场横跳</b>：前置🟢绿灯关键词词条少量改🔵蓝灯常驻、大量改 @D 靠后（注意全改常驻会增加单楼基础字数）' },
+            { key: 'useSwipe',      auto: autoPassed.useSwipe,      txt: '5. <b>滑块代替 Regenerate</b>：重刷改用气泡右下角滑块切换，防删楼错位炸缓存' },
+            { key: 'shortTest',     auto: autoPassed.shortTest,     txt: '6. <b>短文定风再跑长线</b>：不在几万字长文里频繁切预设/开关试风格' },
+            { key: 'cheapSummary',  auto: autoPassed.cheapSummary,  txt: '7. <b>低频总结 + 换便宜模型</b>：20 多楼一总结，且总结单独绑便宜模型（如 Flash）' },
+            { key: 'contChat',      auto: autoPassed.contChat,      txt: '8. <b>5 分钟内集中连聊</b>：应对 1.12 写缓存涨 1.25 倍新规，减少断聊重复暖机' },
+            { key: 'trimDiff',      auto: false,                    txt: '9. <b>AI 精简卡与预设（必看 Diff）</b>：砍掉重复人设废话，逐条核对前后 Diff 防丢魂' },
+            { key: 'trimCotOpt',    auto: autoPassed.noNextOptions, txt: '10. <b>压短思考链 + 关下一步提示</b>：输出永远死贵！关掉末尾选项提示自己想怎么回' },
         ];
 
         const doneCount = CHECKLIST_ITEMS.filter(it => Boolean(settings.pitfallChecklist[it.key] || it.auto)).length;
@@ -2153,14 +2277,17 @@
                 <b>🩺 踩坑全面体检：「${escapeHtml(presetName)}」</b>
                 <span class="${badgeCls}" style="font-weight:800;white-space:nowrap;">${score} / 100 分</span>
             </div>
-            <div class="stcr-audit-sec-title"><span>🔍 预设 · 角色卡 · 输出内鬼扫描</span><span style="opacity:0.68;font-weight:600;">纯只读零修改</span></div>
+            <div class="stcr-audit-sec-title"><span>🔍 预设 · 世界书 · 输出内鬼扫描</span><span style="opacity:0.68;font-weight:600;">纯只读零修改</span></div>
             <div>${staticFindings.map(f => `<div style="margin:3px 0;">${f}</div>`).join('')}</div>
             <div class="stcr-audit-sec-title"><span>🕹️ 近期操作习惯抓虫（近 ${hist.length} 次请求）</span></div>
             <div>${habitFindings.map(f => `<div style="margin:3px 0;">${f}</div>`).join('')}</div>
+            <div style="margin-top:8px;padding:7px 9px;border-radius:8px;background:rgba(245,158,11,0.10);border:1px dashed rgba(217,119,6,0.38);font-size:11.2px;line-height:1.48;">
+                <b>⚠️ 注意事项（改不好也可能增加费用！）：</b>① 世界书🟢绿灯改🔵蓝灯常驻、或常开可选条目会<b>增加每楼基础输入字数</b>（词条少很划算，几万字大世界书全开蓝灯反而变贵，量大请改 <code>@D 2~4</code>）；② 1.12 起 G4 写缓存收 1.25 倍，若只聊一两句就关窗/切卡，重前缀反而多交 25% 写入费。
+            </div>
             <details class="stcr-check-fold" open>
                 <summary class="stcr-check-summary">
-                    <span>📝 9 项烧钱暗坑自查清单（点击逐项核对）</span>
-                    <span id="stcr-chk-progress">${doneCount} / 9 已达标</span>
+                    <span>📝 10 项烧钱暗坑自查清单（点击逐项核对）</span>
+                    <span id="stcr-chk-progress">${doneCount} / 10 已达标</span>
                 </summary>
                 <div class="stcr-check-list">${checklistRowsHtml}</div>
                 <div style="margin-top:7px;display:flex;gap:6px;">
@@ -3213,12 +3340,13 @@
         document.getElementById('stcr-health-strip')?.addEventListener('click', () => {
             openAdvancedView();
         });
-        document.getElementById('stcr-btn-audit')?.addEventListener('click', () => {
+        document.getElementById('stcr-btn-audit')?.addEventListener('click', async () => {
             const box = document.getElementById('stcr-audit-box');
             if (!box) return;
-            const res = auditCurrentPreset();
-            box.innerHTML = res.html;
+            box.innerHTML = '<div style="opacity:0.75;padding:6px 2px;">🩺 正在扫描当前预设、世界书与近期请求习惯…</div>';
             box.classList.add('stcr-open');
+            const res = await auditCurrentPreset();
+            box.innerHTML = res.html;
             box.querySelectorAll('input[data-stcr-chk]').forEach(chk => {
                 chk.addEventListener('change', (ev) => {
                     const k = ev.target.getAttribute('data-stcr-chk');
@@ -3231,7 +3359,7 @@
                     if (row) row.classList.toggle('stcr-chk-done', Boolean(ev.target.checked));
                     const totalChecked = box.querySelectorAll('input[data-stcr-chk]:checked').length;
                     const prog = box.querySelector('#stcr-chk-progress');
-                    if (prog) prog.textContent = `${totalChecked} / 9 已达标`;
+                    if (prog) prog.textContent = `${totalChecked} / 10 已达标`;
                 });
             });
             box.querySelector('#stcr-btn-copy-aiprompt')?.addEventListener('click', () => {
