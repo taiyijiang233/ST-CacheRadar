@@ -1,5 +1,5 @@
 /**
- * 账单雷达 ST-CacheRadar v1.9.1
+ * 账单雷达 ST-CacheRadar v1.9.2
  * Author: 太一
  *
  * Pure frontend SillyTavern extension (Gemini 4 specialized, multi-provider compatible):
@@ -16,7 +16,7 @@
     'use strict';
 
     const EXT_KEY = 'ST_CacheRadar';
-    const VERSION = '1.9.1';
+    const VERSION = '1.9.2';
     const AUTHOR = '太一';
     const OK_LOCK_REGEX = /single (?:brief check|token)\s*\("OK"\)|immediately.*?"OK"|end native\/internal thinking immediately/i;
     const OK_LOCK_TEXT = '\n\n[Internal Thinking Limit]\n- End native/internal thinking IMMEDIATELY after a single brief check ("OK").\n- If the active preset specifies a visible thinking/scratchpad tag, put all planning there; otherwise begin the reply directly without lengthy hidden reasoning.';
@@ -1413,33 +1413,46 @@
         }
 
         if (isMainChatCall) {
+            const tierKey = pricing.label || model || 'default';
             const snapBrief = {
                 model,
+                tierKey,
+                source: src || '',
                 usd: record.usd,
                 thoughtsTokens: record.thoughtsTokens,
                 hitPct: record.hitPct,
                 promptTokens: record.promptTokens,
+                outputTokens: record.outputTokens,
                 okLockMode: record.okLockMode,
                 ttftMs: record.ttftMs,
                 totalMs: record.totalMs,
                 ts: now,
             };
+            settings.stats.baselineByModel = (settings.stats.baselineByModel && typeof settings.stats.baselineByModel === 'object')
+                ? settings.stats.baselineByModel
+                : {};
+            settings.stats.optimizedByModel = (settings.stats.optimizedByModel && typeof settings.stats.optimizedByModel === 'object')
+                ? settings.stats.optimizedByModel
+                : {};
+
             const isBaselineCandidate = record.thoughtsTokens > Number(settings.thoughtsWarnThreshold || 150) || record.hitPct < 20;
             if (isBaselineCandidate) {
-                const prevBase = settings.stats.baselineTurn;
-                const prevBaseUsd = Number(prevBase?.usd ?? (prevBase?.rmb ? prevBase.rmb / settings.usdToRmb : 0));
+                const prevBase = settings.stats.baselineByModel[tierKey];
+                const prevBaseUsd = Number(prevBase?.usd ?? 0);
                 if (!prevBase || record.usd > prevBaseUsd || (record.thoughtsTokens > (prevBase.thoughtsTokens || 0) && record.thoughtsTokens > 300)) {
-                    settings.stats.baselineTurn = snapBrief;
+                    settings.stats.baselineByModel[tierKey] = snapBrief;
                 }
+                settings.stats.baselineTurn = snapBrief;
             }
             const isOptCandidate = (record.hitPct >= 65 && record.thoughtsTokens <= Number(settings.thoughtsWarnThreshold || 150)) ||
                 (record.okLockMode === 'auto_injected' && record.thoughtsTokens <= 50);
             if (isOptCandidate) {
-                const prevOpt = settings.stats.optimizedTurn;
-                const prevOptUsd = Number(prevOpt?.usd ?? (prevOpt?.rmb ? prevOpt.rmb / settings.usdToRmb : Infinity));
+                const prevOpt = settings.stats.optimizedByModel[tierKey];
+                const prevOptUsd = Number(prevOpt?.usd ?? Infinity);
                 if (!prevOpt || record.usd <= prevOptUsd || record.hitPct > (prevOpt.hitPct || 0)) {
-                    settings.stats.optimizedTurn = snapBrief;
+                    settings.stats.optimizedByModel[tierKey] = snapBrief;
                 }
+                settings.stats.optimizedTurn = snapBrief;
             }
         }
 
@@ -1608,6 +1621,38 @@
         return Number(turn.savedUsd ?? (turn.savedRmb ? turn.savedRmb / rate : 0));
     }
 
+    function getModelTierLabel(model, settings, source = '') {
+        return getPricing(model || '', 0, settings, source).label;
+    }
+
+    function findCompatibleSameModelBaseline(rec, settings) {
+        if (!rec || !rec.model) return null;
+        const recTier = getModelTierLabel(rec.model, settings, rec.source || '');
+        const candidates = [];
+        const byModelBase = settings.stats?.baselineByModel?.[recTier];
+        if (byModelBase) candidates.push(byModelBase);
+        const legacyBase = settings.stats?.baselineTurn;
+        if (legacyBase && getModelTierLabel(legacyBase.model, settings, legacyBase.source || '') === recTier) {
+            candidates.push(legacyBase);
+        }
+        for (const h of (settings.history || [])) {
+            if (h && h.isMainChatCall !== false && (h.hitPct < 20 || h.thoughtsTokens > 200)) {
+                if (getModelTierLabel(h.model, settings, h.source || '') === recTier) {
+                    candidates.push(h);
+                }
+            }
+        }
+        for (const c of candidates) {
+            if (!c || !c.promptTokens || !rec.promptTokens) continue;
+            // Strict guard: NEVER mix different models AND NEVER mix wildly different chat lengths (>28% delta)
+            const scaleRatio = Math.abs(c.promptTokens - rec.promptTokens) / rec.promptTokens;
+            if (scaleRatio <= 0.28 && c.thoughtsTokens > 200 && rec.thoughtsTokens <= 50) {
+                return { base: c, tierLabel: recTier };
+            }
+        }
+        return null;
+    }
+
     function stripMoneyText(str) {
         return String(str || '')
             .replace(/本楼多花约\s*¥[\d.]+\s*，且/g, '')
@@ -1750,14 +1795,18 @@
             : '';
 
         let compareHtml = '';
-        const base = settings.stats?.baselineTurn;
-        const baseUsd = getTurnUsd(base, settings);
-        if (!hideMoney && base && rec.isMainChatCall && baseUsd > liveUsd + 0.03 && rec.hitPct >= 65) {
-            const dropPct = Math.round(((baseUsd - liveUsd) / baseUsd) * 100);
-            const tDiff = base.thoughtsTokens > 200 && rec.thoughtsTokens <= 50
-                ? ` ｜ 隐藏思考 ${base.thoughtsTokens} → ${rec.thoughtsTokens} tok`
-                : '';
-            compareHtml = `<div class="stcr-reason-box stcr-reason-ok"><b>✨ 优化前后对比：</b>单楼 ${fmtRmbUsd(baseUsd, settings, 2)} → <b>${fmtRmbUsd(liveUsd, settings, 2)}</b>（直降 ${dropPct}%${tDiff}）</div>`;
+        if (!hideMoney && rec.isMainChatCall && rec.hitPct >= 50) {
+            const matched = findCompatibleSameModelBaseline(rec, settings);
+            const base = matched?.base;
+            const baseUsd = base ? getTurnUsd(base, settings) : 0;
+            if (base && baseUsd > liveFullUsd + 0.015 && baseUsd > liveUsd + 0.02) {
+                const dropPct = Math.round(((baseUsd - liveUsd) / baseUsd) * 100);
+                const tDiff = ` ｜ 隐藏思考 ${base.thoughtsTokens} → ${rec.thoughtsTokens} tok`;
+                compareHtml = `<div class="stcr-reason-box stcr-reason-ok"><b>✨ 同模型优化对比（${escapeHtml(matched.tierLabel)}）：</b>单楼 ${fmtRmbUsd(baseUsd, settings, 2)} → <b>${fmtRmbUsd(liveUsd, settings, 2)}</b>（直降 ${dropPct}%${tDiff}）</div>`;
+            } else if (liveSavedRmb >= 0.02 && liveFullUsd > 0) {
+                const dropPct = Math.round((liveSavedUsd / liveFullUsd) * 100);
+                compareHtml = `<div class="stcr-reason-box stcr-reason-ok"><b>✨ 本楼缓存实省：</b>无缓存原价 ${fmtRmbUsd(liveFullUsd, settings, 2)} → 实付 <b>${fmtRmbUsd(liveUsd, settings, 2)}</b>（省 ¥${liveSavedRmb.toFixed(2)} · 直降 ${dropPct}%）</div>`;
+            }
         }
 
         const lockRowText = rec.okLockMode === 'auto_injected'
@@ -2660,8 +2709,12 @@
             if (hideMoney) {
                 elCompare.style.display = 'none';
             } else {
-                const base = st.baselineTurn;
-                const opt = st.optimizedTurn;
+                const activeTier = getModelTierLabel(activeModelNow, settings, activeSrcNow);
+                const opt = (latestMain && getModelTierLabel(latestMain.model, settings, latestMain.source || '') === activeTier && latestMain.hitPct >= 60)
+                    ? latestMain
+                    : (st.optimizedByModel?.[activeTier] || (st.optimizedTurn && getModelTierLabel(st.optimizedTurn.model, settings) === activeTier ? st.optimizedTurn : null));
+                const matchedBase = opt ? findCompatibleSameModelBaseline(opt, settings) : null;
+                const base = matchedBase?.base || null;
                 const baseUsd = getTurnUsd(base, settings);
                 const optUsd = getTurnUsd(opt, settings);
                 if (base && opt && baseUsd > optUsd + 0.008) {
@@ -2670,7 +2723,7 @@
                     const optTime = opt.totalMs ? `<div style="font-size:11px;opacity:0.85;">⏱ 首字 ${fmtSec(opt.ttftMs)} / 共 ${fmtSec(opt.totalMs)}</div>` : '';
                     elCompare.style.display = 'block';
                     elCompare.innerHTML = `
-                        <div><b>📊 优化前后实测对比</b> <span class="stcr-accent-good" style="font-weight:700;">单楼直降 ${dropPct}%</span></div>
+                        <div><b>📊 同模型优化对比（${escapeHtml(activeTier)}）</b> <span class="stcr-accent-good" style="font-weight:700;">单楼直降 ${dropPct}%</span></div>
                         <div class="stcr-compare-grid">
                             <div class="stcr-compare-col">
                                 <div style="opacity:0.72;font-size:11px;">优化前（基线楼）</div>
@@ -3420,12 +3473,13 @@
                 copyTextReliable(zenSummary, '已复制缓存体检摘要到剪贴板！');
                 return;
             }
-            const base = s.stats.baselineTurn;
-            const opt = s.stats.optimizedTurn;
+            const matched = last ? findCompatibleSameModelBaseline(last, s) : null;
+            const base = matched?.base || null;
+            const opt = last && last.hitPct >= 50 ? last : null;
             const baseUsd = getTurnUsd(base, s);
             const optUsd = getTurnUsd(opt, s);
             const compareLine = (base && opt && baseUsd > optUsd + 0.008)
-                ? `优化前后实测：${fmtRmbUsd(baseUsd, s, 2)} (思考 ${base.thoughtsTokens}) → ${fmtRmbUsd(optUsd, s, 2)} (缓存 ${opt.hitPct}% · 思考 ${opt.thoughtsTokens})，单楼直降 ${Math.round(((baseUsd - optUsd) / baseUsd) * 100)}%`
+                ? `同模型(${matched.tierLabel})优化前后实测：${fmtRmbUsd(baseUsd, s, 2)} (思考 ${base.thoughtsTokens}) → ${fmtRmbUsd(optUsd, s, 2)} (缓存 ${opt.hitPct}% · 思考 ${opt.thoughtsTokens})，单楼直降 ${Math.round(((baseUsd - optUsd) / baseUsd) * 100)}%`
                 : '';
             const summary = [
                 `⚡ 酒馆账单雷达 ST-CacheRadar（Gemini 专精版）`,
